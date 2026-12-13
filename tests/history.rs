@@ -1,0 +1,660 @@
+#[path = "../src/history.rs"]
+mod history;
+
+use history::History;
+use opaste::{Bitmap, Clip, Filter, Limits};
+use rusqlite::Connection;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!(
+            "opaste-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+
+    fn open(&self, limits: Limits) -> History {
+        History::open(&self.0, limits).unwrap()
+    }
+
+    fn db(&self) -> Connection {
+        Connection::open(self.0.join("history.sqlite3")).unwrap()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn image() -> Clip {
+    Clip::Image(Bitmap {
+        width: 2,
+        height: 2,
+        pixels: vec![1, 2, 3, 255, 9, 8, 7, 255, 5, 6, 7, 255, 0, 0, 0, 255],
+    })
+}
+
+#[test]
+fn concurrent_upgrade_keeps_legacy_rows_and_recognizes_html() {
+    let dir = TempDir::new();
+    dir.db()
+        .execute_batch(
+            "CREATE TABLE entries (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, digest BLOB NOT NULL UNIQUE,
+                 kind TEXT NOT NULL, label TEXT NOT NULL, saved INTEGER NOT NULL,
+                 seq INTEGER NOT NULL UNIQUE, bytes INTEGER NOT NULL,
+                 favorite INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE contents (
+                 id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                 body TEXT NOT NULL, data BLOB
+             );
+             INSERT INTO entries VALUES
+                 (42, x'01', 'text', 'old', unixepoch('2020-03-04 12:34', 'utc'), 1, 4, 1, 1),
+                 (43, x'02', 'image', '图片',
+                  unixepoch('now', 'localtime', 'start of day', '+12 hours', '+34 minutes', 'utc'),
+                  2, 1, 0, 0);
+             INSERT INTO contents VALUES (42, 'old', x'01'), (43, '', x'00');",
+        )
+        .unwrap();
+    let start = std::sync::Barrier::new(2);
+    let open = || {
+        start.wait();
+        dir.open(Limits::default())
+    };
+    let (mut writer, reader) = std::thread::scope(|scope| {
+        let worker = scope.spawn(open);
+        (open(), worker.join().unwrap())
+    });
+    let rows = reader.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), 2);
+    let old = &rows[0];
+    assert_eq!(old.id, 42);
+    assert!(old.favorite && old.pinned && old.html);
+    assert_eq!(old.time, "03-04 12:34");
+    assert!(!old.source.is_empty());
+    assert!(old.note.is_empty() && old.group_id.is_none() && old.icon.is_none());
+    assert_eq!(
+        reader.get(old.id).unwrap(),
+        Clip::Rich {
+            text: "old".into(),
+            html: vec![1]
+        }
+    );
+    assert!(!rows[1].html && rows[1].thumbnail.is_none());
+    assert_eq!(rows[1].time, "12:34");
+    writer.set_note(old.id, "迁移后").unwrap();
+    assert_eq!(reader.count("迁移后", Filter::Favorites).unwrap(), 1);
+}
+
+#[test]
+fn duplicate_changes_source_and_preserves_user_metadata() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let clip = Clip::Text("abc".into());
+    let icon = Bitmap {
+        width: 24,
+        height: 24,
+        pixels: [1, 2, 3, 255].repeat(24 * 24),
+    };
+    db.save_with_source(&clip, "before.exe", None).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.toggle(id, true).unwrap();
+    db.toggle(id, false).unwrap();
+    db.set_note(id, "备注%_").unwrap();
+    let group = db.create_group("项目").unwrap();
+    db.assign(id, Some(group)).unwrap();
+    db.save_with_source(&clip, r"C:\private\Editor.exe", Some(&icon))
+        .unwrap();
+    db.save_with_source(&image(), "editor.exe", None).unwrap();
+    drop(db);
+    let mut db = dir.open(Limits::default());
+    let rows = db.list("EDITOR.EXE", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].source, "Editor.exe");
+    assert!(rows[0].favorite && rows[0].pinned);
+    assert_eq!(rows[0].note, "备注%_");
+    assert_eq!(rows[0].group_id, Some(group));
+    assert!(rows.iter().all(|row| row.icon.as_ref() == Some(&icon)));
+    assert_eq!(db.count("private", Filter::All).unwrap(), 0);
+    assert_eq!(db.count("before", Filter::All).unwrap(), 0);
+    db.save(&clip).unwrap();
+    let unknown = &db.list("", Filter::Group(group), 0).unwrap()[0];
+    assert!(!unknown.source.is_empty() && unknown.icon.is_none());
+    assert_eq!(db.count("editor.exe", Filter::All).unwrap(), 1);
+    assert_eq!(
+        db.list("", Filter::Images, 0).unwrap()[0].icon.as_ref(),
+        Some(&icon)
+    );
+    db.clear().unwrap();
+    let icon_count: i64 = dir
+        .db()
+        .query_row("SELECT count(*) FROM source_icons", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(icon_count, 0);
+}
+
+#[test]
+fn invalid_cache_rows_do_not_hide_readable_content() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let icon = Bitmap {
+        width: 24,
+        height: 24,
+        pixels: vec![255; 24 * 24 * 4],
+    };
+    db.save_with_source(&image(), "unknown", Some(&icon))
+        .unwrap();
+    let row = &db.list("", Filter::Images, 0).unwrap()[0];
+    assert!(row.icon.is_none());
+    db.save_with_source(&image(), "Photos.exe", Some(&icon))
+        .unwrap();
+    dir.db()
+        .execute_batch(
+            "UPDATE thumbnails SET width=1.5, height=2, pixels=zeroblob(12);
+             UPDATE source_icons SET pixels=zeroblob(2305);",
+        )
+        .unwrap();
+    let rows = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].thumbnail.is_none() && rows[0].icon.is_none());
+    assert_eq!(db.get(rows[0].id).unwrap(), image());
+}
+
+#[test]
+fn count_matches_all_pages_for_body_note_source_and_group() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let group = db.create_group("资料").unwrap();
+    for i in 0..31 {
+        let text = "长".repeat(300) + &format!("尾部{i}");
+        db.save_with_source(&Clip::Text(text), "Test.exe", None)
+            .unwrap();
+    }
+    db.save(&image()).unwrap();
+    let id = db.list("", Filter::Images, 0).unwrap()[0].id;
+    db.set_note(id, "尾部%_Test").unwrap();
+    db.assign(id, Some(group)).unwrap();
+    db.toggle(id, false).unwrap();
+    for (query, filter, expected) in [
+        ("", Filter::All, 32),
+        ("尾部", Filter::Text, 31),
+        ("test", Filter::All, 32),
+        ("test.exe", Filter::Images, 0),
+        ("%_", Filter::Favorites, 1),
+        ("test", Filter::Group(group), 1),
+        ("尾部", Filter::Files, 0),
+    ] {
+        let first = db.list(query, filter, 0).unwrap();
+        let last = db.list(query, filter, 1).unwrap();
+        assert_eq!(db.count(query, filter).unwrap(), expected);
+        assert_eq!(first.len() + last.len(), expected);
+    }
+}
+
+#[test]
+fn deleting_group_only_unassigns_its_entries() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let other = dir.open(Limits::default());
+    assert!(db.create_group("  ").is_err());
+    let group = db.create_group(" 参考 ").unwrap();
+    assert!(db.create_group("参考").is_err());
+    assert_eq!(other.groups().unwrap(), [(group, "参考".into())]);
+    let clip = Clip::Text("保留正文".into());
+    db.save(&clip).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.set_note(id, "保留备注").unwrap();
+    db.assign(id, Some(group)).unwrap();
+    db.assign(id, None).unwrap();
+    assert_eq!(other.count("", Filter::Group(group)).unwrap(), 0);
+    db.assign(id, Some(group)).unwrap();
+    db.delete_group(group).unwrap();
+    assert!(other.groups().unwrap().is_empty());
+    assert!(db.assign(id, Some(group)).is_err());
+    assert_eq!(other.get(id).unwrap(), clip);
+    let row = &other.list("", Filter::All, 0).unwrap()[0];
+    assert_eq!(row.group_id, None);
+    assert_eq!(row.note, "保留备注");
+    db.set_note(id, "").unwrap();
+    assert_eq!(other.count("备注", Filter::All).unwrap(), 0);
+}
+
+#[test]
+fn thumbnail_is_bounded_and_independent_of_original_and_content_budget() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let image = Clip::Image(Bitmap {
+        width: 320,
+        height: 80,
+        pixels: [5, 6, 7, 255].repeat(320 * 80),
+    });
+    db.save(&image).unwrap();
+    drop(db);
+    let sql = dir.db();
+    let bytes = sql
+        .query_row("SELECT length(data) FROM contents", [], |row| row.get(0))
+        .unwrap();
+    let mut db = dir.open(Limits {
+        bytes,
+        ..Limits::default()
+    });
+    db.save(&image).unwrap();
+    sql.execute("UPDATE contents SET data=x'00'", []).unwrap();
+    let rows = db.list("图片", Filter::Images, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    let preview = rows[0].thumbnail.as_ref().unwrap();
+    assert_eq!((preview.width, preview.height), (200, 50));
+    assert_eq!(preview.pixels, [5, 6, 7, 255].repeat(200 * 50));
+    assert!(db.get(rows[0].id).is_err());
+}
+
+#[test]
+fn old_thumbnail_is_rebuilt_from_the_original_once() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let image = Clip::Image(Bitmap {
+        width: 320,
+        height: 80,
+        pixels: [5, 6, 7, 255].repeat(320 * 80),
+    });
+    db.save(&image).unwrap();
+    let id = db.list("", Filter::Images, 0).unwrap()[0].id;
+    dir.db()
+        .execute(
+            "UPDATE thumbnails SET width=80, height=32, pixels=? WHERE id=?",
+            ([1u8, 2, 3, 255].repeat(80 * 32), id),
+        )
+        .unwrap();
+    let first = db.list("", Filter::Images, 0).unwrap();
+    let preview = first[0].thumbnail.as_ref().unwrap();
+    assert_eq!((preview.width, preview.height), (200, 50));
+    assert_eq!(preview.pixels, [5, 6, 7, 255].repeat(200 * 50));
+    dir.db()
+        .execute(
+            "UPDATE thumbnails SET width=80, height=32, pixels=? WHERE id=?",
+            ([9u8, 9, 9, 255].repeat(80 * 32), id),
+        )
+        .unwrap();
+    let second = db.list("", Filter::Images, 0).unwrap();
+    assert_eq!(second[0].thumbnail.as_ref().unwrap().pixels[0], 9);
+}
+
+#[test]
+fn round_trip_and_filter_all_formats() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let text = "示例\r\n100%_原文";
+    let clips = [
+        Clip::Text(text.into()),
+        Clip::Rich {
+            text: text.into(),
+            html: b"Version:1.0\r\n<b>One</b>\0".to_vec(),
+        },
+        Clip::Rich {
+            text: text.into(),
+            html: b"Version:1.0\r\n<i>One</i>\0".to_vec(),
+        },
+        Clip::Files(vec![r"C:\测试\a.txt".into(), r"D:\foo bar\b.jpg".into()]),
+        image(),
+    ];
+    for clip in &clips {
+        db.save(clip).unwrap();
+    }
+    drop(db);
+    let db = dir.open(Limits::default());
+    let rows = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), clips.len());
+    for (row, clip) in rows.iter().zip(clips.iter().rev()) {
+        assert_eq!(&db.get(row.id).unwrap(), clip);
+    }
+    assert_eq!(db.list("%_", Filter::Text, 0).unwrap().len(), 3);
+    assert_eq!(db.list("%_", Filter::All, 0).unwrap().len(), 3);
+    assert_eq!(
+        db.list("B.JPG", Filter::Files, 0).unwrap()[0].kind,
+        Filter::Files
+    );
+    assert_eq!(
+        db.list("", Filter::Images, 0).unwrap()[0].kind,
+        Filter::Images
+    );
+    assert!(db.list("One", Filter::All, 0).unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_moves_to_front_without_losing_id_or_flags() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let first = Clip::Text("甲".into());
+    db.save(&first).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.toggle(id, false).unwrap();
+    db.save(&image()).unwrap();
+    db.save(&first).unwrap();
+    let rows = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, id);
+    assert_eq!(db.list("", Filter::Favorites, 0).unwrap(), rows[..1]);
+    db.toggle(id, true).unwrap();
+    db.save(&first).unwrap();
+    db.save(&image()).unwrap();
+    let rows = db.list("", Filter::All, 0).unwrap();
+    assert!(rows[0].pinned && rows[0].favorite);
+    db.toggle(id, false).unwrap();
+    db.clear().unwrap();
+    assert_eq!(db.get(id).unwrap(), first);
+    db.toggle(id, true).unwrap();
+    db.clear().unwrap();
+    assert!(db.get(id).is_err());
+}
+
+#[test]
+fn stable_pages_and_bounded_preview() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    for i in 0..30 {
+        db.save(&Clip::Text(i.to_string())).unwrap();
+    }
+    let long = Clip::Text("中🙂".repeat(5000) + "尾部");
+    db.save(&long).unwrap();
+    let page = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(page.len(), 30);
+    assert!(page[0].label.chars().count() <= 256);
+    assert_eq!(db.get(page[0].id).unwrap(), long);
+    assert_eq!(db.list("尾部", Filter::Text, 0).unwrap(), page[..1]);
+    assert_eq!(page[29].label, "1");
+    let last = db.list("", Filter::All, 1).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].label, "0");
+    assert!(db.list("", Filter::All, 2).unwrap().is_empty());
+    assert!(db.list("", Filter::All, usize::MAX).unwrap().is_empty());
+}
+
+#[test]
+fn expiry_uses_individual_days_and_keeps_protected_rows() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    db.save(&Clip::Text("已收藏".into())).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.toggle(id, false).unwrap();
+    db.save(&Clip::Text("已过期".into())).unwrap();
+    db.save(&Clip::Files(vec!["a".into()])).unwrap();
+    db.save(&image()).unwrap();
+    drop(db);
+    dir.db()
+        .execute("UPDATE entries SET saved = unixepoch() - 172800", [])
+        .unwrap();
+    let db = dir.open(Limits {
+        text_days: 1,
+        file_days: 0,
+        image_days: 3,
+        ..Limits::default()
+    });
+    assert_eq!(db.list("", Filter::All, 0).unwrap().len(), 3);
+    assert_eq!(db.list("", Filter::Text, 0).unwrap()[0].id, id);
+}
+
+#[test]
+fn count_is_per_kind_and_byte_budget_includes_protected_content() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits {
+        per_kind: 1,
+        bytes: 0,
+        ..Limits::default()
+    });
+    db.save(&Clip::Text("原文".into())).unwrap();
+    db.save(&Clip::Rich {
+        text: "abc".into(),
+        html: vec![1, 2],
+    })
+    .unwrap();
+    db.save(&Clip::Files(vec!["a".into()])).unwrap();
+    assert_eq!(db.list("", Filter::All, 0).unwrap().len(), 2);
+    assert!(db.list("原文", Filter::All, 0).unwrap().is_empty());
+    let rich = db.list("", Filter::Text, 0).unwrap()[0].id;
+    db.toggle(rich, true).unwrap();
+    drop(db);
+    let mut db = dir.open(Limits {
+        bytes: 8,
+        ..Limits::default()
+    });
+    db.save(&Clip::Text("中".into())).unwrap();
+    assert_eq!(db.list("", Filter::All, 0).unwrap().len(), 2);
+    assert!(db.list("", Filter::Files, 0).unwrap().is_empty());
+    drop(db);
+    let db = dir.open(Limits {
+        bytes: 1,
+        ..Limits::default()
+    });
+    assert_eq!(db.list("", Filter::All, 0).unwrap().len(), 1);
+    assert_eq!(db.list("", Filter::All, 0).unwrap()[0].id, rich);
+}
+
+#[test]
+fn oversized_save_does_not_evict_existing_history() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits {
+        bytes: 6,
+        per_kind: 2,
+        ..Limits::default()
+    });
+    db.save(&Clip::Text("one".into())).unwrap();
+    db.save(&Clip::Text("two".into())).unwrap();
+    let before = db.list("", Filter::All, 0).unwrap();
+    let result = db.save(&Clip::Rich {
+        text: "abc".into(),
+        html: vec![1, 2, 3, 4],
+    });
+    assert_eq!(db.list("", Filter::All, 0).unwrap(), before);
+    assert!(result.unwrap_err().contains("容量"));
+    assert_eq!(db.get(before[1].id).unwrap(), Clip::Text("one".into()));
+}
+
+#[test]
+fn protected_content_reduces_available_budget_without_sacrificing_ordinary_rows() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits {
+        bytes: 8,
+        ..Limits::default()
+    });
+    db.save(&Clip::Text("abc".into())).unwrap();
+    db.save(&Clip::Text("def".into())).unwrap();
+    let saved = db.list("", Filter::All, 0).unwrap();
+    db.toggle(saved[0].id, true).unwrap();
+    db.toggle(saved[1].id, false).unwrap();
+    db.save(&Clip::Text("xy".into())).unwrap();
+    let before = db.list("", Filter::All, 0).unwrap();
+    let result = db.save(&Clip::Text("123".into()));
+    assert_eq!(db.list("", Filter::All, 0).unwrap(), before);
+    assert!(result.unwrap_err().contains("容量"));
+    db.delete(saved[0].id).unwrap();
+    db.save(&Clip::Text("123".into())).unwrap();
+    assert_eq!(db.list("", Filter::All, 0).unwrap().len(), 3);
+    db.clear().unwrap();
+    db.save(&Clip::Text("12345".into())).unwrap();
+    assert_eq!(db.list("", Filter::All, 0).unwrap().len(), 2);
+}
+
+#[test]
+fn byte_eviction_stops_after_enough_unprotected_rows() {
+    let dir = TempDir::new();
+    let limits = Limits {
+        bytes: 10,
+        ..Limits::default()
+    };
+    let mut a = dir.open(limits);
+    let mut b = dir.open(limits);
+    a.save(&Clip::Text("aa".into())).unwrap();
+    a.save(&Clip::Text("pin".into())).unwrap();
+    let pinned = b.list("", Filter::All, 0).unwrap()[0].id;
+    b.toggle(pinned, true).unwrap();
+    b.save(&Clip::Text("bbb".into())).unwrap();
+    a.save(&Clip::Text("cc".into())).unwrap();
+    b.save(&Clip::Text("1234".into())).unwrap();
+    let rows = a.list("", Filter::All, 0).unwrap();
+    let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(labels, ["pin", "1234", "cc"]);
+}
+
+#[test]
+fn protected_duplicates_survive_a_smaller_budget_after_upgrade() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let clip = Clip::Text("abcdef".into());
+    db.save(&clip).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.toggle(id, true).unwrap();
+    db.toggle(id, false).unwrap();
+    drop(db);
+    // 模拟还没有容量统计表的旧库。
+    dir.db()
+        .execute_batch(
+            "DROP TRIGGER usage_insert; DROP TRIGGER usage_delete; DROP TRIGGER usage_update;
+         DROP TABLE byte_usage;",
+        )
+        .unwrap();
+    let mut db = dir.open(Limits {
+        bytes: 4,
+        ..Limits::default()
+    });
+    db.save(&clip).unwrap();
+    db.toggle(id, true).unwrap();
+    assert!(db.save(&Clip::Text("a".into())).is_err());
+    assert_eq!(db.get(id).unwrap(), clip);
+    db.toggle(id, false).unwrap();
+    db.save(&Clip::Text("1234".into())).unwrap();
+    assert_eq!(db.list("", Filter::All, 0).unwrap()[0].label, "1234");
+}
+
+#[test]
+fn deleting_a_file_reference_never_touches_the_file() {
+    let dir = TempDir::new();
+    let path = dir.0.join("sample.txt");
+    fs::write(&path, "sample").unwrap();
+    let mut db = dir.open(Limits::default());
+    let files = Clip::Files(vec![path.to_str().unwrap().into()]);
+    db.save(&files).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.delete(id).unwrap();
+    db.save(&files).unwrap();
+    assert!(db.get(id).is_err());
+    db.clear().unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), "sample");
+}
+
+#[test]
+fn snapshot_keeps_pages_stable_while_another_connection_reorders_history() {
+    let dir = TempDir::new();
+    let reader = dir.open(Limits::default());
+    let mut writer = dir.open(Limits::default());
+    for i in 0..31 {
+        writer.save(&Clip::Text(i.to_string())).unwrap();
+    }
+
+    let last = reader
+        .snapshot(|view| {
+            let first = view.list("", Filter::All, 0)?;
+            assert_eq!(first.last().unwrap().label, "1");
+            writer.save(&Clip::Text("0".into()))?;
+            writer.save(&Clip::Text("new".into()))?;
+            assert_eq!(view.list("", Filter::All, 0)?, first);
+            view.list("", Filter::All, 1)
+        })
+        .unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].label, "0");
+    assert_eq!(reader.list("", Filter::All, 0).unwrap()[0].label, "new");
+
+    let failed: Result<(), String> = reader.snapshot(|view| {
+        view.list("", Filter::All, 0)?;
+        Err("取消读取".into())
+    });
+    assert_eq!(failed.unwrap_err(), "取消读取");
+    writer.clear().unwrap();
+    assert!(reader
+        .snapshot(|view| view.list("", Filter::All, 0))
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn independent_connections_see_commits_and_share_deduplication() {
+    let dir = TempDir::new();
+    let start = std::sync::Barrier::new(2);
+    let copy = || {
+        start.wait();
+        let mut db = dir.open(Limits::default());
+        for i in 0..10 {
+            db.save(&Clip::Text(i.to_string())).unwrap();
+            assert!(!db.list("", Filter::All, 0).unwrap().is_empty());
+        }
+        db
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let worker = scope.spawn(copy);
+        let a = copy();
+        (a, worker.join().unwrap())
+    });
+    let rows = a.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(b.list("", Filter::All, 0).unwrap(), rows);
+}
+
+#[test]
+fn failed_insert_rolls_back_metadata_and_bad_png_does_not_break_listing() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let sql = dir.db();
+    sql.execute_batch(
+        "CREATE TRIGGER fail_insert BEFORE INSERT ON contents
+         BEGIN SELECT RAISE(ABORT, '模拟写入失败'); END;",
+    )
+    .unwrap();
+    assert!(db.save(&image()).is_err());
+    assert!(db.list("", Filter::All, 0).unwrap().is_empty());
+    sql.execute_batch("DROP TRIGGER fail_insert").unwrap();
+    db.save(&image()).unwrap();
+    let data: Vec<u8> = sql
+        .query_row("SELECT data FROM contents", [], |row| row.get(0))
+        .unwrap();
+    assert!(data.starts_with(b"\x89PNG\r\n\x1a\n"));
+    sql.execute("UPDATE contents SET data=x'00'", []).unwrap();
+    let id = db.list("", Filter::All, 0).unwrap()[0].id;
+    assert!(db.get(id).is_err());
+    db.delete(id).unwrap();
+    let count: i64 = sql
+        .query_row("SELECT count(*) FROM contents", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn invalid_sizes_and_paths_are_rejected_before_storage() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    for (width, height) in [(0, 0), (1, 1), (u32::MAX, u32::MAX)] {
+        assert!(db
+            .save(&Clip::Image(Bitmap {
+                width,
+                height,
+                pixels: vec![]
+            }))
+            .is_err());
+    }
+    assert!(db.save(&Clip::Files(vec![])).is_err());
+    assert!(db.save(&Clip::Files(vec!["a\0b".into()])).is_err());
+    assert!(db.list("", Filter::All, 0).unwrap().is_empty());
+}

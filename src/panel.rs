@@ -1,0 +1,848 @@
+//! 非模态历史窗口。业务操作由主消息循环执行，窗口过程只显示已完成的帧。
+#[path = "panel/menu.rs"]
+mod menu;
+#[path = "panel/paint.rs"]
+mod paint;
+#[path = "panel/preview.rs"]
+mod preview;
+#[path = "panel/prompt.rs"]
+mod prompt;
+#[path = "panel/view.rs"]
+mod view;
+
+use crate::history::History;
+use opaste::{wide, Filter};
+use paint::Paint;
+use std::cell::{Cell, RefCell};
+use std::ptr::{null, null_mut};
+use view::Hit;
+pub(crate) use view::View;
+use windows_sys::core::w;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL},
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Dispatch,
+    Handled,
+    Close,
+    Settings,
+    Paste(i64),
+    Plain(i64),
+    Pin(i64),
+    Favorite(i64),
+    Delete(i64),
+    Stick(i64),
+    Copy(i64),
+    Ocr(i64),
+}
+
+pub(super) const PASTE: usize = 20;
+pub(super) const PLAIN: usize = 21;
+pub(super) const COPY: usize = 22;
+pub(super) const PIN: usize = 23;
+pub(super) const FAVORITE: usize = 24;
+pub(super) const STICK: usize = 25;
+pub(super) const OCR: usize = 26;
+pub(super) const DELETE: usize = 27;
+const RESCALE: u32 = WM_APP + 10;
+const ACTIVATION: u32 = WM_APP + 11;
+const CLOSE: u32 = WM_APP + 12;
+const SEARCH: usize = 1;
+const PREVIEW: usize = 2;
+const MOUSE_LEAVE: u32 = 0x02a3;
+const DEFAULT_WIDTH: i32 = 440;
+const DEFAULT_HEIGHT: i32 = 760;
+const MIN_WIDTH: i32 = 304;
+
+// 不把 App 或数据库指针交给可重入的 Win32 窗口过程。
+thread_local! {
+    static FRAME: RefCell<Option<Paint>> = const { RefCell::new(None) };
+    static CLICK_TARGET: Cell<Option<HWND>> = const { Cell::new(None) };
+    // 指向 Window 里堆上的 View。只在调节大小的模态循环里使用，那时主循环不持有借用。
+    static VIEW: Cell<*mut View> = const { Cell::new(std::ptr::null_mut()) };
+    static SHOWN: Cell<usize> = const { Cell::new(1) };
+    static PANEL_SIZE: Cell<Option<(i32, i32, i32)>> = const { Cell::new(None) };
+}
+
+pub struct Window {
+    hwnd: HWND,
+    edit: HWND,
+    class: u16,
+    pub target: HWND,
+    view: Box<View>,
+    visible: usize,
+    pending: Option<Action>,
+    wheel: i32,
+    last_click: Option<i64>,
+    preview_id: Option<i64>,
+    preview: Option<preview::Preview>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.dismiss_preview();
+        VIEW.set(null_mut());
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
+            UnregisterClassW(self.class as *const u16, GetModuleHandleW(null()));
+        }
+        FRAME.take();
+        CLICK_TARGET.take();
+    }
+}
+
+impl Window {
+    pub fn hidden(db: &History, target: HWND) -> Result<Self, String> {
+        if FRAME.with_borrow(Option::is_some) {
+            return Err("历史面板已打开".into());
+        }
+        let mut view = Box::new(View::default());
+        view.load(db, "", Filter::All, 0)?;
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let class = WNDCLASSW {
+                style: CS_DBLCLKS | CS_DROPSHADOW,
+                hInstance: instance,
+                lpszClassName: w!("OPaste.History"),
+                lpfnWndProc: Some(window_proc),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                ..Default::default()
+            };
+            let atom = RegisterClassW(&class);
+            if atom == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut window = Self {
+                hwnd: null_mut(),
+                edit: null_mut(),
+                class: atom,
+                target,
+                view,
+                visible: 1,
+                pending: None,
+                wheel: 0,
+                last_click: None,
+                preview_id: None,
+                preview: None,
+            };
+            let mut cursor = POINT::default();
+            // 自检使用固定坐标，不依赖当前鼠标位置。
+            if !target.is_null() {
+                GetCursorPos(&mut cursor);
+            }
+            window.hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                class.lpszClassName,
+                w!("OPaste · 剪贴板历史"),
+                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN,
+                cursor.x,
+                cursor.y,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            let hwnd = window.hwnd;
+            if hwnd.is_null() {
+                return Err("无法创建历史面板".into());
+            }
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            ) == 0
+            {
+                return Err("无法获取当前屏幕工作区".into());
+            }
+            let rc = placement(info.rcWork, cursor, GetDpiForWindow(hwnd) as i32);
+            if !position(hwnd, rc) {
+                return Err("无法放置历史面板".into());
+            }
+            let round = DWMWCP_ROUND;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&round as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            window.edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                null(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                1,
+                1,
+                hwnd,
+                SEARCH as HMENU,
+                instance,
+                null(),
+            );
+            if window.edit.is_null() {
+                return Err("无法创建搜索框".into());
+            }
+            SendMessageW(window.edit, EM_SETLIMITTEXT, 1024, 0);
+            SendMessageW(
+                window.edit,
+                EM_SETCUEBANNER,
+                1,
+                w!("搜索剪贴板...") as isize,
+            );
+            window.layout()?;
+            VIEW.set(std::ptr::from_mut(&mut *window.view));
+            Ok(window)
+        }
+    }
+
+    pub fn activate(&mut self, target: HWND) {
+        CLICK_TARGET.take();
+        if target != self.hwnd && !target.is_null() {
+            self.target = target;
+        }
+        unsafe {
+            ShowWindow(self.hwnd, SW_SHOW);
+            SetForegroundWindow(self.hwnd);
+            SetFocus(self.edit);
+            SendMessageW(self.edit, EM_SETSEL, 0, -1);
+        }
+    }
+
+    fn layout(&mut self) -> Result<(), String> {
+        self.visible = relayout(self.hwnd, &mut self.view)?;
+        Ok(())
+    }
+
+    fn redraw(&self) {
+        FRAME.with_borrow(|frame| {
+            if let Some(frame) = frame {
+                frame.render(&self.view);
+            }
+        });
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    pub fn refresh(&mut self, db: &History) -> Result<(), String> {
+        self.dismiss_preview();
+        self.view.refresh(db, self.visible)?;
+        self.redraw();
+        Ok(())
+    }
+
+    pub fn pinned(&self) -> bool {
+        self.view.pinned
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn frame_size(&self) -> (i32, i32) {
+        FRAME.with_borrow(|frame| frame.as_ref().map(Paint::size).unwrap_or((0, 0)))
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn resize_to(&self, width: i32, height: i32) {
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                0,
+                0,
+                width,
+                height,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn hit_at(&self, x: i32, y: i32) -> isize {
+        unsafe {
+            let mut outer = RECT::default();
+            GetWindowRect(self.hwnd, &mut outer);
+            let packed = (((outer.top + y) as u16 as u32) << 16) | (outer.left + x) as u16 as u32;
+            SendMessageW(self.hwnd, WM_NCHITTEST, 0, packed as isize)
+        }
+    }
+
+    pub fn owns(&self, msg: &MSG) -> bool {
+        msg.hwnd == self.hwnd || msg.hwnd == self.edit
+    }
+
+    fn search(&mut self, db: &History) -> Result<(), String> {
+        unsafe { KillTimer(self.hwnd, SEARCH) };
+        let mut buf = [0u16; 1025];
+        let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
+        let query = String::from_utf16_lossy(&buf[..n as usize]);
+        if query != self.view.query {
+            self.dismiss_preview();
+            self.view.load(db, &query, self.view.filter, 0)?;
+            self.redraw();
+        }
+        Ok(())
+    }
+
+    fn hit(&self, lp: LPARAM) -> Hit {
+        let x = lp as i16 as i32;
+        let y = (lp >> 16) as i16 as i32;
+        FRAME.with_borrow(|frame| {
+            frame
+                .as_ref()
+                .map_or(Hit::Nothing, |p| p.hit(&self.view, x, y))
+        })
+    }
+
+    fn hover(&mut self, hit: Hit) {
+        if self.view.hover == hit {
+            return;
+        }
+        if self.view.hover == Hit::Nothing {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe { TrackMouseEvent(&mut track) };
+        }
+        self.dismiss_preview();
+        self.view.hover = hit;
+        if let Hit::Row(i) = hit {
+            let row = &self.view.rows[i];
+            // 快速划过列表时不读原图。延迟期间记录可能重排，因此只记 ID。
+            if row.kind == Filter::Images && unsafe { SetTimer(self.hwnd, PREVIEW, 300, None) } != 0
+            {
+                self.preview_id = Some(row.id);
+            }
+        }
+        self.redraw();
+    }
+
+    fn dismiss_preview(&mut self) {
+        if self.preview_id.take().is_some() {
+            unsafe { KillTimer(self.hwnd, PREVIEW) };
+        }
+        self.preview = None;
+    }
+
+    fn show_preview(&mut self, db: &History) -> Result<(), String> {
+        let Some(id) = self.preview_id.take() else {
+            return Ok(());
+        };
+        unsafe { KillTimer(self.hwnd, PREVIEW) };
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) } == 0 {
+            return Ok(());
+        }
+        let mut point = cursor;
+        if unsafe { ScreenToClient(self.hwnd, &mut point) } == 0 {
+            return Ok(());
+        }
+        let current =
+            FRAME.with_borrow(|frame| frame.as_ref().map(|p| p.hit(&self.view, point.x, point.y)));
+        let Some(Hit::Row(i)) = current else {
+            return Ok(());
+        };
+        if self.view.hover != Hit::Row(i) || self.view.rows[i].id != id {
+            return Ok(());
+        }
+        if let opaste::Clip::Image(image) = db.get(id)? {
+            self.preview = Some(preview::Preview::show(self.hwnd, cursor, &image)?);
+        }
+        Ok(())
+    }
+
+    pub fn handle(&mut self, msg: &MSG, db: &mut History) -> Result<Action, String> {
+        self.visible = SHOWN.get();
+        if matches!(
+            msg.message,
+            WM_KEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MOUSEWHEEL | ACTIVATION | RESCALE
+        ) {
+            let close_preview = msg.message == WM_KEYDOWN
+                && msg.wParam == VK_ESCAPE as usize
+                && self.preview.is_some();
+            self.dismiss_preview();
+            if close_preview {
+                return Ok(Action::Handled);
+            }
+        }
+        if let Some(target) = CLICK_TARGET.take() {
+            self.target = target;
+        }
+        if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL) {
+            self.pending = None;
+        }
+        match msg.message {
+            WM_CLOSE | CLOSE => return Ok(Action::Close),
+            ACTIVATION => {
+                self.pending = None;
+                if dismisses(msg.wParam as u32, msg.lParam as usize, self.pinned())
+                    && unsafe { GetForegroundWindow() } != self.hwnd
+                {
+                    return Ok(Action::Close);
+                }
+            }
+            RESCALE => self.layout()?,
+            WM_TIMER if msg.wParam == SEARCH => self.search(db)?,
+            WM_TIMER if msg.wParam == PREVIEW => self.show_preview(db)?,
+            WM_MOUSEMOVE if msg.hwnd == self.hwnd => {
+                self.hover(self.hit(msg.lParam));
+            }
+            MOUSE_LEAVE => self.hover(Hit::Nothing),
+            WM_MOUSEWHEEL => {
+                self.wheel += (msg.wParam >> 16) as i16 as i32;
+                let steps = self.wheel / 120;
+                self.wheel %= 120;
+                if steps != 0 {
+                    let edge = if steps < 0 {
+                        self.view.first + self.visible - 1
+                    } else {
+                        self.view.first
+                    };
+                    self.view.selected = edge.min(self.view.rows.len().saturating_sub(1));
+                    self.view.navigate(db, -steps as isize, self.visible)?;
+                    self.redraw();
+                }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN if msg.hwnd == self.hwnd => {
+                let hit = self.hit(msg.lParam);
+                let original = hit.row().map(|i| self.view.rows[i].id);
+                self.search(db)?;
+                let current = self.hit(msg.lParam);
+                if original != current.row().map(|i| self.view.rows[i].id)
+                    || current != hit
+                    || unsafe { GetForegroundWindow() } != self.hwnd
+                {
+                    return Ok(Action::Handled);
+                }
+                if let Some(i) = hit.row() {
+                    self.view.selected = i;
+                    self.redraw();
+                    if msg.message == WM_RBUTTONDOWN {
+                        return self.row_menu(db);
+                    }
+                    let id = self.view.rows[i].id;
+                    if msg.message == WM_LBUTTONDBLCLK
+                        && hit == Hit::Row(i)
+                        && self.last_click == Some(id)
+                    {
+                        return Ok(Action::Paste(id));
+                    }
+                    self.last_click = (hit == Hit::Row(i)).then_some(id);
+                }
+                if msg.message == WM_LBUTTONDOWN {
+                    if self.view.hover != hit {
+                        self.dismiss_preview();
+                    }
+                    return self.click(hit, db);
+                }
+            }
+            WM_KEYDOWN
+                if unsafe { GetForegroundWindow() == self.hwnd && GetFocus() == msg.hwnd } =>
+            {
+                return self.key(msg, db)
+            }
+            WM_KEYUP if msg.wParam == VK_SHIFT as usize => {
+                if unsafe { GetForegroundWindow() } == self.hwnd {
+                    if let Some(action) = self.pending.take() {
+                        return Ok(action);
+                    }
+                }
+                return Ok(Action::Dispatch);
+            }
+            _ => return Ok(Action::Dispatch),
+        }
+        Ok(Action::Handled)
+    }
+
+    fn key(&mut self, msg: &MSG, db: &mut History) -> Result<Action, String> {
+        let key = msg.wParam as u16;
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+        if key != VK_RETURN {
+            self.pending = None;
+        }
+        let list = msg.hwnd == self.hwnd;
+        match key {
+            VK_ESCAPE => return Ok(Action::Close),
+            VK_F if ctrl => unsafe {
+                SetFocus(self.edit);
+                SendMessageW(self.edit, EM_SETSEL, 0, -1);
+            },
+            VK_TAB => unsafe {
+                SetFocus(if msg.hwnd == self.edit {
+                    self.hwnd
+                } else {
+                    self.edit
+                });
+            },
+            VK_RETURN if msg.lParam & (1 << 30) != 0 => {}
+            VK_RETURN => {
+                self.search(db)?;
+                if !shift {
+                    return Ok(self.action(PASTE));
+                }
+                // 保留具体记录 ID，等 Shift 松开后再恢复原窗口并粘贴。
+                self.pending = self.view.action(PLAIN);
+            }
+            VK_UP | VK_DOWN => {
+                self.search(db)?;
+                let step = if key == VK_UP { -1 } else { 1 };
+                self.view.navigate(db, step, self.visible)?;
+                self.redraw();
+            }
+            VK_PRIOR | VK_NEXT => {
+                self.search(db)?;
+                return self.click(
+                    if key == VK_PRIOR {
+                        Hit::Prev
+                    } else {
+                        Hit::Next
+                    },
+                    db,
+                );
+            }
+            VK_1..=VK_5 if ctrl => {
+                self.search(db)?;
+                let tabs = [
+                    Filter::All,
+                    Filter::Text,
+                    Filter::Images,
+                    Filter::Files,
+                    Filter::Favorites,
+                ];
+                return self.click(Hit::Filter(tabs[(key - VK_1) as usize]), db);
+            }
+            VK_APPS | VK_F10 if key == VK_APPS || shift => {
+                self.search(db)?;
+                return self.row_menu(db);
+            }
+            VK_SPACE if list => return Ok(self.action(STICK)),
+            VK_DELETE if list => return Ok(self.action(DELETE)),
+            VK_C if ctrl && list => return Ok(self.action(COPY)),
+            _ => return Ok(Action::Dispatch),
+        }
+        Ok(Action::Handled)
+    }
+
+    fn action(&self, cmd: usize) -> Action {
+        self.view.action(cmd).unwrap_or(Action::Handled)
+    }
+
+    fn click(&mut self, hit: Hit, db: &mut History) -> Result<Action, String> {
+        match hit {
+            Hit::Drag => unsafe {
+                let pos = GetMessagePos();
+                SendMessageW(
+                    self.hwnd,
+                    WM_NCLBUTTONDOWN,
+                    HTCAPTION as usize,
+                    pos as isize,
+                );
+            },
+            Hit::Search => unsafe {
+                SetFocus(self.edit);
+            },
+            Hit::Row(i) => {
+                unsafe { SetFocus(self.hwnd) };
+                if self.view.rows[i].kind == Filter::Images && self.preview.is_none() {
+                    self.hover(hit);
+                    self.preview_id = Some(self.view.rows[i].id);
+                    self.show_preview(db)?;
+                }
+            }
+            Hit::Filter(filter) => {
+                self.view.load(db, &self.view.query.clone(), filter, 0)?;
+                unsafe { SetFocus(self.edit) };
+            }
+            Hit::Prev | Hit::Next => {
+                let page = if hit == Hit::Prev {
+                    self.view.page.saturating_sub(1)
+                } else {
+                    self.view.page + 1
+                };
+                if page != self.view.page && page < self.view.total.div_ceil(30) {
+                    self.view
+                        .load(db, &self.view.query.clone(), self.view.filter, page)?;
+                }
+            }
+            Hit::PinWindow => self.view.pinned = !self.view.pinned,
+            Hit::Copy(_) => return Ok(self.action(COPY)),
+            Hit::Favorite(_) => return Ok(self.action(FAVORITE)),
+            Hit::Pin(_) => return Ok(self.action(PIN)),
+            Hit::Delete(_) => return Ok(self.action(DELETE)),
+            Hit::Groups => self.groups(db, false)?,
+            Hit::AddGroup => self.new_group(db, false)?,
+            Hit::More => return self.more(db),
+            Hit::Help => self.help(),
+            Hit::Nothing => {}
+        }
+        self.redraw();
+        Ok(Action::Handled)
+    }
+}
+
+pub(super) fn minimum_size(dpi: i32) -> (i32, i32) {
+    let dpi = dpi.max(1);
+    // 与绘制时的下限一致：放得下搜索、分类、一行记录和底栏。
+    (MIN_WIDTH * dpi / 96, 360 * dpi / 96)
+}
+
+pub(super) fn remember_panel_size(width: i32, height: i32, dpi: i32) {
+    let (min_width, min_height) = minimum_size(dpi);
+    if width < min_width || height < min_height {
+        return;
+    }
+    PANEL_SIZE.set(Some((width, height, dpi.max(1))));
+}
+
+#[cfg(test)]
+#[allow(dead_code)] // 集成测试会调用；二进制的单元测试目标看不到那个引用。
+pub(super) fn clear_panel_size() {
+    PANEL_SIZE.set(None);
+}
+
+fn panel_size(dpi: i32) -> (i32, i32) {
+    let (min_width, min_height) = minimum_size(dpi);
+    PANEL_SIZE.get().map_or(
+        (DEFAULT_WIDTH * dpi / 96, DEFAULT_HEIGHT * dpi / 96),
+        |(width, height, old)| {
+            let old = old.max(1);
+            (
+                (width * dpi / old).max(min_width),
+                (height * dpi / old).max(min_height),
+            )
+        },
+    )
+}
+
+pub(super) fn placement(work: RECT, cursor: POINT, dpi: i32) -> RECT {
+    let (width, height) = panel_size(dpi);
+    fit(
+        work,
+        cursor.x - width / 2,
+        cursor.y - 56 * dpi / 96,
+        width,
+        height,
+    )
+}
+
+/// 按当前客户区重建一帧。调用期间不能再进入本函数。
+fn relayout(hwnd: HWND, view: &mut View) -> Result<usize, String> {
+    unsafe {
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client) == 0 || client.right < 1 || client.bottom < 1 {
+            return Err("无法读取历史面板大小".into());
+        }
+        let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+        let frame = Paint::new(client.right, client.bottom, dpi)?;
+        let visible = frame.visible();
+        view.reveal(visible);
+        let edit = GetDlgItem(hwnd, SEARCH as i32);
+        if !edit.is_null() {
+            let bounds = frame.edit_rect();
+            SendMessageW(edit, WM_SETFONT, frame.edit_font() as usize, 0);
+            MoveWindow(
+                edit,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                1,
+            );
+        }
+        frame.render(view);
+        FRAME.replace(Some(frame));
+        SHOWN.set(visible);
+        let mut outer = RECT::default();
+        if GetWindowRect(hwnd, &mut outer) != 0 {
+            remember_panel_size(outer.right - outer.left, outer.bottom - outer.top, dpi);
+        }
+        InvalidateRect(hwnd, null(), 0);
+        Ok(visible)
+    }
+}
+
+fn resize_edges(width: i32, height: i32, x: i32, y: i32, dpi: i32) -> Option<LRESULT> {
+    let grip = (6 * dpi.max(1) / 96).clamp(4, 16);
+    if x < 0 || y < 0 || x >= width || y >= height || width <= grip * 2 || height <= grip * 2 {
+        return None;
+    }
+    let left = x < grip;
+    let right = x >= width - grip;
+    let top = y < grip;
+    let bottom = y >= height - grip;
+    let edge = match (left, right, top, bottom) {
+        (true, _, true, _) => HTTOPLEFT,
+        (_, true, true, _) => HTTOPRIGHT,
+        (true, _, _, true) => HTBOTTOMLEFT,
+        (_, true, _, true) => HTBOTTOMRIGHT,
+        (true, _, _, _) => HTLEFT,
+        (_, true, _, _) => HTRIGHT,
+        (_, _, true, _) => HTTOP,
+        (_, _, _, true) => HTBOTTOM,
+        _ => return None,
+    };
+    Some(edge as LRESULT)
+}
+
+fn fit(work: RECT, x: i32, y: i32, width: i32, height: i32) -> RECT {
+    let width = width.min(work.right - work.left);
+    let height = height.min(work.bottom - work.top);
+    let left = x.clamp(work.left, work.right - width);
+    let top = y.clamp(work.top, work.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+unsafe fn position(hwnd: HWND, rc: RECT) -> bool {
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        rc.left,
+        rc.top,
+        rc.right - rc.left,
+        rc.bottom - rc.top,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    ) != 0
+}
+
+pub(super) fn dismisses(msg: u32, wp: WPARAM, pinned: bool) -> bool {
+    msg == WM_CLOSE
+        || (!pinned
+            && ((msg == WM_ACTIVATE && wp & 0xffff == WA_INACTIVE as usize)
+                || (msg == WM_ACTIVATEAPP && wp == 0)))
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND if wp & 0xffff == SEARCH && wp >> 16 == EN_CHANGE as usize => {
+            if SetTimer(hwnd, SEARCH, 110, None) == 0 {
+                PostMessageW(hwnd, WM_TIMER, SEARCH, 0);
+            }
+            0
+        }
+        WM_NCCALCSIZE if wp != 0 => 0,
+        WM_NCHITTEST => {
+            let x = (lp & 0xffff) as u16 as i16 as i32;
+            let y = ((lp >> 16) & 0xffff) as u16 as i16 as i32;
+            let mut outer = RECT::default();
+            GetWindowRect(hwnd, &mut outer);
+            let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+            if let Some(edge) = resize_edges(
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+                x - outer.left,
+                y - outer.top,
+                dpi,
+            ) {
+                return edge;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_GETMINMAXINFO if lp != 0 => {
+            let limit = &mut *(lp as *mut MINMAXINFO);
+            let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
+            let (min_width, min_height) = minimum_size(dpi);
+            let mut outer = RECT::default();
+            GetWindowRect(hwnd, &mut outer);
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(
+                MonitorFromRect(&outer, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            ) != 0
+            {
+                let work = monitor.rcWork;
+                let max_width = (work.right - work.left).max(1);
+                let max_height = (work.bottom - work.top).max(1);
+                limit.ptMinTrackSize = POINT {
+                    x: min_width.min(max_width),
+                    y: min_height.min(max_height),
+                };
+                limit.ptMaxTrackSize = POINT {
+                    x: max_width,
+                    y: max_height,
+                };
+            }
+            0
+        }
+        WM_SIZE => {
+            let ptr = VIEW.get();
+            if let Some(view) = unsafe { ptr.as_mut() } {
+                let _ = relayout(hwnd, view);
+            }
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            FRAME.with_borrow(|frame| {
+                if !frame.as_ref().is_some_and(|frame| frame.blit(dc)) {
+                    FillRect(dc, &ps.rcPaint, GetStockObject(WHITE_BRUSH));
+                }
+            });
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_CLOSE => {
+            PostMessageW(hwnd, CLOSE, 0, 0);
+            0
+        }
+        WM_ACTIVATE | WM_ACTIVATEAPP => {
+            // 固定面板可能已跨过多个应用。鼠标重新激活时只认刚才失去焦点的窗口。
+            if msg == WM_ACTIVATE && wp & 0xffff == WA_CLICKACTIVE as usize {
+                CLICK_TARGET.set(Some(lp as HWND));
+            }
+            PostMessageW(hwnd, ACTIVATION, msg as usize, wp as isize);
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+        WM_DPICHANGED if lp != 0 => {
+            let mut rc = *(lp as *const RECT);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST), &mut info) != 0 {
+                let dpi = (wp & 0xffff) as i32;
+                let (min_width, min_height) = minimum_size(dpi);
+                rc = fit(
+                    info.rcWork,
+                    rc.left,
+                    rc.top,
+                    (rc.right - rc.left).max(min_width),
+                    (rc.bottom - rc.top).max(min_height),
+                );
+            }
+            position(hwnd, rc);
+            PostMessageW(hwnd, RESCALE, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}

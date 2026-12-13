@@ -1,0 +1,54 @@
+// 布局使用对话框单位，随系统字体和显示器 DPI 缩放。控件编号见 preferences.rs。
+#define DS_CENTER 0x0800
+#define DS_SETFONT 0x0040
+#define DS_MODALFRAME 0x0080
+#define WS_POPUP 0x80000000
+#define WS_CAPTION 0x00C00000
+#define WS_SYSMENU 0x00080000
+#define ES_UPPERCASE 0x0008
+#define ES_CENTER 0x0001
+#define ES_NUMBER 0x2000
+#define ES_AUTOHSCROLL 0x0080
+
+101 DIALOGEX 0, 0, 354, 294
+STYLE WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT
+CAPTION "OPaste 设置"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    ICON 1, -1, 14, 10, 20, 20
+    LTEXT "剪贴板历史", 100, 42, 8, 218, 12
+    LTEXT "仅保存在本机，未加密。记录开关立即生效。", -1, 42, 22, 220, 12
+    GROUPBOX "全局快捷键（A 至 Z）", -1, 11, 39, 332, 41
+    LTEXT "历史   Alt +", -1, 23, 56, 49, 12
+    EDITTEXT 110, 74, 53, 30, 17, ES_UPPERCASE | ES_CENTER
+    LTEXT "截图   Alt +", -1, 134, 56, 49, 12
+    EDITTEXT 111, 185, 53, 30, 17, ES_UPPERCASE | ES_CENTER
+    LTEXT "贴图   Alt +", -1, 245, 56, 49, 12
+    EDITTEXT 112, 296, 53, 30, 17, ES_UPPERCASE | ES_CENTER
+
+    GROUPBOX "截图与贴图", -1, 11, 86, 332, 60
+    AUTOCHECKBOX "框选时显示像素放大镜", 120, 23, 100, 142, 15
+    AUTOCHECKBOX "默认仅定位窗口，不选子控件", 121, 175, 100, 161, 15
+    AUTOCHECKBOX "图片贴出后自动识别文字", 122, 23, 121, 146, 15
+    LTEXT "关闭后仍可按 Shift + C 识别并复制", -1, 175, 123, 162, 13
+
+    GROUPBOX "历史与隐私", -1, 11, 152, 332, 103
+    LTEXT "文本（天）", -1, 23, 167, 55, 12
+    LTEXT "图片（天）", -1, 85, 167, 55, 12
+    LTEXT "文件（天）", -1, 147, 167, 55, 12
+    LTEXT "每类条数", -1, 209, 167, 55, 12
+    LTEXT "容量（MiB）", -1, 271, 167, 65, 12
+    EDITTEXT 130, 23, 181, 54, 16, ES_NUMBER | ES_AUTOHSCROLL
+    EDITTEXT 131, 85, 181, 54, 16, ES_NUMBER | ES_AUTOHSCROLL
+    EDITTEXT 132, 147, 181, 54, 16, ES_NUMBER | ES_AUTOHSCROLL
+    EDITTEXT 133, 209, 181, 54, 16, ES_NUMBER | ES_AUTOHSCROLL
+    EDITTEXT 134, 271, 181, 59, 16, ES_NUMBER | ES_AUTOHSCROLL
+    LTEXT "0 表示不限。收藏与置顶的记录不会被自动清理。", -1, 23, 201, 307, 12
+    LTEXT "排除程序（填写 .exe 文件名，多个用逗号分隔）", -1, 23, 216, 308, 12
+    EDITTEXT 140, 23, 230, 307, 16, ES_AUTOHSCROLL
+
+    PUSHBUTTON "恢复默认", 150, 11, 264, 64, 20
+    PUSHBUTTON "取消", 2, 207, 264, 62, 20
+    DEFPUSHBUTTON "保存", 1, 277, 264, 66, 20
+    PUSHBUTTON "暂停记录", 101, 271, 11, 71, 19
+END

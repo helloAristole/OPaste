@@ -1,0 +1,199 @@
+#![allow(dead_code)]
+#[path = "../src/history.rs"]
+mod history;
+#[path = "../src/panel.rs"]
+mod panel;
+
+use history::History;
+use opaste::{Bitmap, Clip, Filter, Limits};
+use panel::{Action, View};
+use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+// 隐藏窗口测试会在同一进程注册并注销同名的 Win32 窗口类。
+static PANEL_WINDOW: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn database(test: impl FnOnce(&mut History)) {
+    let dir = std::env::temp_dir().join(format!(
+        "opaste-panel-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = History::open(&dir, Limits::default()).unwrap();
+    test(&mut db);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn search_filter_and_paging_use_real_totals() {
+    database(|db| {
+        for n in 0..60 {
+            db.save(&Clip::Text(format!("中文 {n}"))).unwrap();
+        }
+        let mut view = View::default();
+        view.load(db, "", Filter::All, 0).unwrap();
+        assert_eq!((view.total, view.rows.len()), (60, 30));
+        view.load(db, "", Filter::All, 2).unwrap();
+        assert_eq!(view.page, 1);
+        assert_eq!(view.rows[29].label, "中文 0");
+        db.toggle(view.rows[0].id, false).unwrap();
+        view.load(db, "中文", Filter::Favorites, 0).unwrap();
+        assert_eq!((view.page, view.total), (0, 1));
+        view.load(db, "不存在", Filter::Text, 0).unwrap();
+        assert_eq!(view.action(panel::PASTE), None);
+    });
+}
+
+#[test]
+fn moving_across_a_page_and_deleting_last_record_does_not_leave_an_empty_page() {
+    database(|db| {
+        for n in 0..31 {
+            db.save(&Clip::Text(n.to_string())).unwrap();
+        }
+        let mut view = View::default();
+        view.load(db, "", Filter::All, 0).unwrap();
+        view.navigate(db, 29, 6).unwrap();
+        assert_eq!((view.first, view.selected), (24, 29));
+        view.navigate(db, 1, 6).unwrap();
+        assert_eq!((view.page, view.selected), (1, 0));
+        view.navigate(db, -1, 6).unwrap();
+        assert_eq!((view.page, view.first, view.selected), (0, 24, 29));
+        view.navigate(db, 1, 6).unwrap();
+        db.delete(view.rows[0].id).unwrap();
+        view.refresh(db, 6).unwrap();
+        assert_eq!(view.page, 0);
+        assert_eq!(view.total, 30);
+    });
+}
+
+#[test]
+fn actions_keep_selected_id_on_refresh_and_reject_invalid_targets() {
+    database(|db| {
+        db.save(&Clip::Text("示例".into())).unwrap();
+        let mut view = View::default();
+        view.load(db, "", Filter::All, 0).unwrap();
+        let id = view.rows[0].id;
+        db.save(&Clip::Image(Bitmap {
+            width: 1,
+            height: 1,
+            pixels: vec![255; 4],
+        }))
+        .unwrap();
+        view.refresh(db, 6).unwrap();
+        for (cmd, expected) in [
+            (panel::PASTE, Action::Paste(id)),
+            (panel::PLAIN, Action::Plain(id)),
+            (panel::STICK, Action::Stick(id)),
+            (panel::DELETE, Action::Delete(id)),
+            (panel::FAVORITE, Action::Favorite(id)),
+            (panel::COPY, Action::Copy(id)),
+            (panel::PIN, Action::Pin(id)),
+        ] {
+            assert_eq!(view.action(cmd), Some(expected));
+        }
+        assert_eq!(view.action(panel::OCR), None);
+        assert_eq!(view.action(999), None);
+        view.selected = 0;
+        assert_eq!(view.action(panel::PLAIN), None);
+        assert_eq!(view.action(panel::OCR), Some(Action::Ocr(view.rows[0].id)));
+        view.selected = usize::MAX;
+        assert_eq!(view.action(panel::DELETE), None);
+    });
+}
+
+#[test]
+fn pinning_suppresses_auto_dismiss_but_not_close() {
+    for (msg, wp) in [
+        (WM_ACTIVATE, WA_INACTIVE as usize),
+        (WM_ACTIVATE, 1 << 16),
+        (WM_ACTIVATEAPP, 0),
+    ] {
+        assert!(panel::dismisses(msg, wp, false));
+        assert!(!panel::dismisses(msg, wp, true));
+    }
+    assert!(panel::dismisses(WM_CLOSE, 0, true));
+    assert!(!panel::dismisses(WM_ACTIVATE, WA_ACTIVE as usize, false));
+    assert!(!panel::dismisses(WM_ACTIVATEAPP, 1, false));
+}
+
+#[test]
+fn hidden_window_releases_resources_and_guards_against_reentry() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    database(|db| {
+        for _ in 0..3 {
+            let window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+            assert!(panel::Window::hidden(db, std::ptr::null_mut()).is_err());
+            drop(window);
+        }
+    });
+}
+
+#[test]
+fn placement_handles_negative_monitor_coordinates_and_small_work_areas() {
+    panel::clear_panel_size();
+    let work = RECT {
+        left: -1920,
+        top: -100,
+        right: 0,
+        bottom: 980,
+    };
+    let cursor = POINT { x: -5, y: 970 };
+    let normal = panel::placement(work, cursor, 96);
+    let large = panel::placement(work, cursor, 144);
+    assert!(large.right - large.left > normal.right - normal.left);
+    assert!(large.left >= work.left && large.right <= work.right);
+    assert!(large.top >= work.top && large.bottom <= work.bottom);
+    let small = RECT {
+        left: -800,
+        top: 0,
+        right: 0,
+        bottom: 600,
+    };
+    let fitted = panel::placement(small, cursor, 192);
+    assert!(fitted.left >= small.left && fitted.right <= small.right);
+    assert!(fitted.top >= small.top && fitted.bottom <= small.bottom);
+}
+
+#[test]
+fn remembered_size_scales_and_stays_inside_the_work_area() {
+    panel::clear_panel_size();
+    panel::remember_panel_size(500, 800, 96);
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 2000,
+        bottom: 1200,
+    };
+    let cursor = POINT { x: 1000, y: 600 };
+    let placed = panel::placement(work, cursor, 192);
+    assert_eq!(placed.right - placed.left, 1000);
+    assert_eq!(placed.bottom - placed.top, 1200);
+    panel::clear_panel_size();
+    let restored = panel::placement(work, cursor, 96);
+    assert_eq!(
+        (
+            restored.right - restored.left,
+            restored.bottom - restored.top
+        ),
+        (440, 760)
+    );
+}
+
+#[test]
+fn edges_resize_the_frame() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    database(|db| {
+        let window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+        let (before_w, before_h) = window.frame_size();
+        window.resize_to(700, 900);
+        let (width, height) = window.frame_size();
+        assert!(width > before_w && height > before_h);
+        assert_eq!((width, height), (700, 900));
+        assert_eq!(window.hit_at(1, height / 2), HTLEFT as isize);
+        assert_eq!(window.hit_at(width / 2, height / 2), HTCLIENT as isize);
+        assert_eq!(window.hit_at(width - 2, height - 2), HTBOTTOMRIGHT as isize);
+    });
+    panel::clear_panel_size();
+}

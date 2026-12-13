@@ -1,0 +1,755 @@
+use opaste::{Bitmap, Clip, Filter, Limits, Summary};
+use rusqlite::types::Value;
+use rusqlite::{params, params_from_iter, Connection, ErrorCode, Transaction, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+// 单条安全上限独立于用户配置的历史总容量，避免损坏的数据触发超大分配。
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+const MAX_FILES: usize = 16_384;
+const MAX_IMAGE: usize = 64 * 1024 * 1024;
+const PAGE_SIZE: i64 = 30;
+const UNKNOWN_SOURCE: &str = "未知来源";
+const ICON_SIZE: u32 = 24;
+// 卡片里要能看清截图，预览按这个上限等比缩小。旧的 80×32 仍能读出来。
+const THUMB_WIDTH: u32 = 200;
+const THUMB_HEIGHT: u32 = 130;
+const OLD_THUMB_WIDTH: u32 = 80;
+const OLD_THUMB_HEIGHT: u32 = 32;
+
+pub struct History {
+    db: Connection,
+    pub(crate) limits: Limits,
+    // 这一轮已经试过补预览的记录。原图不大、补完尺寸不变时，避免每次刷新都再解码。
+    refreshed: RefCell<HashSet<i64>>,
+}
+
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+impl History {
+    pub fn open(dir: &Path, limits: Limits) -> Result<Self, String> {
+        let mut db = Connection::open(dir.join("history.sqlite3")).map_err(error)?;
+        let timeout = Duration::from_secs(5);
+        db.busy_timeout(timeout).map_err(error)?;
+        // 两个连接首次切换 WAL 时，锁升级可能跳过 busy_timeout。
+        let start = Instant::now();
+        while let Err(e) = db.execute_batch("PRAGMA journal_mode=WAL;") {
+            if e.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) || start.elapsed() >= timeout
+            {
+                return Err(format!("启用 WAL 失败：{e}"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA cache_size=-1024;")
+            .map_err(error)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entries (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 digest BLOB NOT NULL UNIQUE,
+                 kind TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 saved INTEGER NOT NULL,
+                 seq INTEGER NOT NULL UNIQUE,
+                 bytes INTEGER NOT NULL,
+                 favorite INTEGER NOT NULL DEFAULT 0,
+                 pinned INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS by_position ON entries(pinned DESC, seq DESC);
+             CREATE INDEX IF NOT EXISTS by_age ON entries(kind, saved);
+             CREATE INDEX IF NOT EXISTS by_kind_seq ON entries(kind, seq)
+                 WHERE NOT favorite AND NOT pinned;
+             CREATE TABLE IF NOT EXISTS contents (
+                 id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                 body TEXT NOT NULL,
+                 data BLOB
+             );",
+        )
+        .map_err(|e| format!("建表失败：{e}"))?;
+        migrate_summaries(&tx).map_err(|e| format!("升级历史摘要失败：{e}"))?;
+        // 旧库首次打开时汇总一次。之后由同一事务内的触发器维护，两个连接共享计数。
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS byte_usage AS
+                 SELECT coalesce(sum(bytes), 0) AS total,
+                        coalesce(sum(bytes) FILTER (WHERE favorite OR pinned), 0) AS protected
+                 FROM entries;
+             CREATE TRIGGER IF NOT EXISTS usage_insert AFTER INSERT ON entries BEGIN
+                 UPDATE byte_usage SET total = total + NEW.bytes,
+                     protected = protected + NEW.bytes * (NEW.favorite OR NEW.pinned);
+             END;
+             CREATE TRIGGER IF NOT EXISTS usage_delete AFTER DELETE ON entries BEGIN
+                 UPDATE byte_usage SET total = total - OLD.bytes,
+                     protected = protected - OLD.bytes * (OLD.favorite OR OLD.pinned);
+             END;
+             CREATE TRIGGER IF NOT EXISTS usage_update AFTER UPDATE OF favorite, pinned ON entries BEGIN
+                 UPDATE byte_usage SET protected = protected
+                     + NEW.bytes * ((NEW.favorite OR NEW.pinned) - (OLD.favorite OR OLD.pinned));
+             END;",
+        ).map_err(error)?;
+        prune(&tx, limits).map_err(error)?;
+        tx.commit().map_err(error)?;
+        Ok(Self {
+            db,
+            limits,
+            refreshed: RefCell::new(HashSet::new()),
+        })
+    }
+
+    pub fn save(&mut self, clip: &Clip) -> Result<(), String> {
+        self.save_with_source(clip, "", None)
+    }
+
+    pub fn save_with_source(
+        &mut self,
+        clip: &Clip,
+        source: &str,
+        icon: Option<&Bitmap>,
+    ) -> Result<(), String> {
+        // 只保留进程文件名；无来源时不能在不同程序之间共享图标。
+        let mut source = source.rsplit(['\\', '/', ':']).next().unwrap_or("").trim();
+        if source.is_empty()
+            || source == "未知"
+            || source.eq_ignore_ascii_case("unknown")
+            || source.chars().any(char::is_control)
+            || source.encode_utf16().count() > 255
+        {
+            source = UNKNOWN_SOURCE;
+        }
+        let icon = icon.filter(|icon| {
+            source != UNKNOWN_SOURCE
+                && icon.width == ICON_SIZE
+                && icon.height == ICON_SIZE
+                && icon.pixels.len() == (ICON_SIZE * ICON_SIZE * 4) as usize
+                && icon.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255)
+        });
+        let paths;
+        let (kind, body, html): (&str, &str, Option<&[u8]>) = match clip {
+            Clip::Text(text) => ("text", text, None),
+            Clip::Rich { text, html } => ("text", text, Some(html)),
+            Clip::Files(files) => {
+                validate_paths(files.iter().map(String::as_str))?;
+                paths = files.join("\n");
+                ("files", &paths, None)
+            }
+            Clip::Image(_) => ("image", "", None),
+        };
+        if body.len().saturating_add(html.map_or(0, <[u8]>::len)) > MAX_TEXT {
+            return Err("文本或富文本过大".into());
+        }
+
+        // 明确字段边界；位图按原始内容去重，不依赖 PNG 压缩器版本。
+        let mut hash = Sha256::new();
+        hash.update(kind);
+        hash.update((body.len() as u64).to_le_bytes());
+        hash.update(body);
+        if let Some(bytes) = html {
+            hash.update(b"html");
+            hash.update(bytes);
+        }
+        let label = if let Clip::Image(bitmap) = clip {
+            if image_size(bitmap.width, bitmap.height)? != bitmap.pixels.len() {
+                return Err("位图数据长度错误".into());
+            }
+            hash.update(bitmap.width.to_le_bytes());
+            hash.update(bitmap.height.to_le_bytes());
+            hash.update(&bitmap.pixels);
+            "图片".to_string()
+        } else {
+            body.chars()
+                .take(160)
+                .collect::<String>()
+                .replace(['\r', '\n', '\t'], " ")
+        };
+        let digest: [u8; 32] = hash.finalize().into();
+
+        // 压缩期间不占用写锁，去重仍在事务内判断。
+        let (png, preview) = match clip {
+            Clip::Image(bitmap) => (Some(encode_png(bitmap)?), Some(thumbnail(bitmap))),
+            _ => (None, None),
+        };
+        let data = png.as_deref().or(html);
+        // 保留旧版内容容量口径，派生的缩略图和共享图标不重复计费。
+        let bytes = body.len() + data.map_or(0, <[u8]>::len);
+
+        // 同一秒内也按复制顺序排列；重复复制不改变 id、收藏或置顶。
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        let seq: i64 = tx
+            .query_row("SELECT coalesce(max(seq), 0) + 1 FROM entries", [], |row| {
+                row.get(0)
+            })
+            .map_err(error)?;
+        let updated = tx
+            .execute(
+                "UPDATE entries SET saved=unixepoch(), seq=?, source=? WHERE digest=?",
+                params![seq, source, digest],
+            )
+            .map_err(error)?;
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO entries(digest, kind, label, saved, seq, bytes, source)
+                 VALUES (?, ?, ?, unixepoch(), ?, ?, ?)",
+                params![digest, kind, label, seq, bytes, source],
+            )
+            .map_err(error)?;
+        }
+        if self.limits.bytes > 0 {
+            // 清理前确保最新记录能留下；重复复制的保护项不新增占用。
+            let required: u64 = tx
+                .query_row(
+                    "SELECT CASE WHEN favorite OR pinned THEN 0 ELSE protected + bytes END
+                 FROM entries CROSS JOIN byte_usage WHERE seq=?",
+                    [seq],
+                    |row| row.get(0),
+                )
+                .map_err(error)?;
+            if required > self.limits.bytes {
+                return Err("历史容量不足：新内容与收藏、置顶记录无法同时保留".into());
+            }
+        }
+        if updated == 0 {
+            tx.execute(
+                "INSERT INTO contents(id, body, data) VALUES (?, ?, ?)",
+                params![tx.last_insert_rowid(), body, data],
+            )
+            .map_err(error)?;
+        }
+        if let Some(icon) = icon {
+            tx.execute(
+                "INSERT INTO source_icons(source, pixels) VALUES (?, ?)
+                 ON CONFLICT(source) DO UPDATE SET pixels=excluded.pixels
+                 WHERE pixels<>excluded.pixels",
+                params![source, icon.pixels],
+            )
+            .map_err(error)?;
+        }
+        if let Some(preview) = preview {
+            // 重复复制旧图片时也能补齐预览，不在迁移阶段读取原图。
+            tx.execute(
+                "INSERT INTO thumbnails(id, width, height, pixels)
+                 SELECT id, ?, ?, ? FROM entries WHERE seq=?
+                 ON CONFLICT(id) DO NOTHING",
+                params![preview.width, preview.height, preview.pixels, seq],
+            )
+            .map_err(error)?;
+        }
+        prune(&tx, self.limits).map_err(error)?;
+        tx.commit().map_err(error)
+    }
+
+    /// 同一批分页查询共享首次读取时的快照。回调结束即释放，不跨面板交互持有。
+    pub fn snapshot<T>(&self, f: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {
+        let tx = self.db.unchecked_transaction().map_err(error)?;
+        let result = f(self)?;
+        tx.commit().map_err(error)?;
+        Ok(result)
+    }
+
+    pub fn count(&self, query: &str, filter: Filter) -> Result<usize, String> {
+        let (selection, args) = matching_entries(query, filter);
+        let sql = format!("SELECT count(*) {selection}");
+        self.db
+            .query_row(&sql, params_from_iter(args), |row| row.get(0))
+            .map_err(error)
+    }
+
+    pub fn list(&self, query: &str, filter: Filter, page: usize) -> Result<Vec<Summary>, String> {
+        let Some(offset) = i64::try_from(page)
+            .ok()
+            .and_then(|p| p.checked_mul(PAGE_SIZE))
+        else {
+            return Ok(Vec::new());
+        };
+        let (selection, mut args) = matching_entries(query, filter);
+        args.extend([Value::Integer(PAGE_SIZE), Value::Integer(offset)]);
+        // 先按索引取一页 ID，再查显示内容。旧库只判断富文本是否有 data，不读取原图。
+        let sql = format!(
+            "WITH page AS (
+                 SELECT id {selection} ORDER BY pinned DESC, seq DESC LIMIT ? OFFSET ?
+             )
+             SELECT e.id, e.label, e.kind, e.favorite, e.pinned,
+                    CASE WHEN e.kind='text' THEN EXISTS(
+                        SELECT 1 FROM contents WHERE id=e.id AND data IS NOT NULL
+                    ) ELSE 0 END,
+                    strftime(CASE WHEN date(e.saved, 'unixepoch', 'localtime')=date('now', 'localtime')
+                                  THEN '%H:%M' ELSE '%m-%d %H:%M' END,
+                             e.saved, 'unixepoch', 'localtime'),
+                    e.source, e.note, e.group_id, i.pixels, t.width, t.height, t.pixels
+             FROM page JOIN entries e ON e.id=page.id
+             LEFT JOIN source_icons i ON i.source=e.source
+                 AND typeof(i.pixels)='blob' AND length(i.pixels)={ICON_SIZE}*{ICON_SIZE}*4
+             LEFT JOIN thumbnails t ON t.id=e.id AND e.kind='image'
+                 AND typeof(t.width)='integer' AND typeof(t.height)='integer'
+                 AND t.width BETWEEN 1 AND {THUMB_WIDTH} AND t.height BETWEEN 1 AND {THUMB_HEIGHT}
+                 AND typeof(t.pixels)='blob' AND length(t.pixels)=t.width*t.height*4
+             ORDER BY e.pinned DESC, e.seq DESC"
+        );
+        let mut stmt = self.db.prepare(&sql).map_err(error)?;
+        let rows = stmt
+            .query_map(params_from_iter(args), |row| {
+                let kind = match row.get::<_, String>(2)?.as_str() {
+                    "text" => Filter::Text,
+                    "files" => Filter::Files,
+                    "image" => Filter::Images,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                let icon = row.get::<_, Option<Vec<u8>>>(10)?.map(|pixels| Bitmap {
+                    width: ICON_SIZE,
+                    height: ICON_SIZE,
+                    pixels,
+                });
+                let thumbnail = match row.get(13)? {
+                    Some(pixels) => Some(Bitmap {
+                        width: row.get(11)?,
+                        height: row.get(12)?,
+                        pixels,
+                    }),
+                    None => None,
+                };
+                Ok(Summary {
+                    id: row.get(0)?,
+                    label: row.get(1)?,
+                    kind,
+                    favorite: row.get(3)?,
+                    pinned: row.get(4)?,
+                    html: row.get(5)?,
+                    time: row.get(6)?,
+                    source: row.get(7)?,
+                    note: row.get(8)?,
+                    group_id: row.get(9)?,
+                    icon,
+                    thumbnail,
+                })
+            })
+            .map_err(error)?;
+        let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(error)?;
+        self.refresh_old_previews(&mut rows);
+        Ok(rows)
+    }
+
+    // 只处理当前这一页里仍停在旧 80×32 上限的图片。一次只解码一张，写成新预览后立刻丢掉原图。
+    fn refresh_old_previews(&self, rows: &mut [Summary]) {
+        for row in rows {
+            if row.kind != Filter::Images || !old_preview(row.thumbnail.as_ref()) {
+                continue;
+            }
+            if self.refreshed.borrow().contains(&row.id) {
+                continue;
+            }
+            match self.preview_from_original(row.id) {
+                Ok(Some(preview)) => {
+                    self.refreshed.borrow_mut().insert(row.id);
+                    row.thumbnail = Some(preview);
+                }
+                Ok(None) => {
+                    self.refreshed.borrow_mut().insert(row.id);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn preview_from_original(&self, id: i64) -> Result<Option<Bitmap>, String> {
+        let Clip::Image(bitmap) = self.get(id)? else {
+            return Ok(None);
+        };
+        let preview = thumbnail(&bitmap);
+        self.db
+            .execute(
+                "INSERT INTO thumbnails(id, width, height, pixels) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                     width=excluded.width, height=excluded.height, pixels=excluded.pixels",
+                params![id, preview.width, preview.height, &preview.pixels],
+            )
+            .map_err(error)?;
+        Ok(Some(preview))
+    }
+
+    pub fn groups(&self) -> Result<Vec<(i64, String)>, String> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id, name FROM clip_groups ORDER BY id")
+            .map_err(error)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(error)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(error)
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<i64, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) || name.chars().count() > 128 {
+            return Err("分组名应为 1 至 128 个可显示字符".into());
+        }
+        let inserted = self
+            .db
+            .execute(
+                "INSERT INTO clip_groups(name) VALUES (?) ON CONFLICT(name) DO NOTHING",
+                [name],
+            )
+            .map_err(error)?;
+        if inserted == 0 {
+            return Err("分组名已存在".into());
+        }
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn delete_group(&mut self, group: i64) -> Result<(), String> {
+        // 外键只清空归属，记录本身及其内容保留。
+        self.db
+            .execute("DELETE FROM clip_groups WHERE id=?", [group])
+            .map_err(error)?;
+        Ok(())
+    }
+
+    pub fn assign(&mut self, id: i64, group: Option<i64>) -> Result<(), String> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE entries SET group_id=? WHERE id=?",
+                params![group, id],
+            )
+            .map_err(error)?;
+        if changed == 0 {
+            return Err("记录不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_note(&mut self, id: i64, note: &str) -> Result<(), String> {
+        if note.contains('\0') || note.chars().count() > 4096 {
+            return Err("备注不能包含空字符或超过 4096 个字符".into());
+        }
+        let changed = self
+            .db
+            .execute("UPDATE entries SET note=? WHERE id=?", params![note, id])
+            .map_err(error)?;
+        if changed == 0 {
+            return Err("记录不存在".into());
+        }
+        Ok(())
+    }
+
+    pub fn get(&self, id: i64) -> Result<Clip, String> {
+        let sql = "SELECT kind, body, data FROM entries JOIN contents USING(id)
+             WHERE id=? AND octet_length(body) + coalesce(length(data), 0)
+                   <= CASE WHEN kind='image' THEN ? ELSE ? END";
+        let mut stmt = self.db.prepare(sql).map_err(error)?;
+        let mut rows = stmt
+            .query(params![id, MAX_IMAGE, MAX_TEXT])
+            .map_err(error)?;
+        let row = rows.next().map_err(error)?.ok_or("记录不存在或内容过大")?;
+        let body = row.get_ref(1).map_err(error)?.as_str().map_err(error)?;
+        let data = row
+            .get_ref(2)
+            .map_err(error)?
+            .as_blob_or_null()
+            .map_err(error)?;
+        match (row.get::<_, String>(0).map_err(error)?.as_str(), data) {
+            ("text", None) => Ok(Clip::Text(body.into())),
+            ("text", Some(html)) => Ok(Clip::Rich {
+                text: body.into(),
+                html: html.into(),
+            }),
+            ("files", None) => {
+                validate_paths(body.split('\n'))?;
+                Ok(Clip::Files(body.split('\n').map(String::from).collect()))
+            }
+            ("image", Some(png)) => decode_png(png).map(Clip::Image),
+            _ => Err("历史记录格式错误".into()),
+        }
+    }
+
+    pub fn toggle(&mut self, id: i64, pin: bool) -> Result<(), String> {
+        let sql = if pin {
+            "UPDATE entries SET pinned=NOT pinned WHERE id=?"
+        } else {
+            "UPDATE entries SET favorite=NOT favorite WHERE id=?"
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        if tx.execute(sql, [id]).map_err(error)? == 0 {
+            return Err("记录不存在".into());
+        }
+        prune(&tx, self.limits).map_err(error)?;
+        tx.commit().map_err(error)
+    }
+
+    pub fn delete(&mut self, id: i64) -> Result<(), String> {
+        self.db
+            .execute("DELETE FROM entries WHERE id=?", [id])
+            .map_err(error)?;
+        Ok(())
+    }
+
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.db
+            .execute("DELETE FROM entries WHERE NOT favorite AND NOT pinned", [])
+            .map_err(error)?;
+        Ok(())
+    }
+}
+
+// 统计和分页使用同一套条件。只有搜索且摘要未命中时才匹配正文，跳过图片和 HTML。
+fn matching_entries(query: &str, filter: Filter) -> (String, Vec<Value>) {
+    let mut conditions = Vec::new();
+    let mut args = Vec::new();
+    match filter {
+        Filter::All => {}
+        Filter::Text => conditions.push("kind='text'"),
+        Filter::Images => conditions.push("kind='image'"),
+        Filter::Files => conditions.push("kind='files'"),
+        Filter::Favorites => conditions.push("favorite=1"),
+        Filter::Group(id) => {
+            conditions.push("group_id=?");
+            args.push(Value::Integer(id));
+        }
+    }
+    if !query.is_empty() {
+        conditions.push(
+            "(instr(lower(label), lower(:query)) > 0
+              OR instr(lower(note), lower(:query)) > 0
+              OR instr(lower(source), lower(:query)) > 0
+              OR (kind<>'image' AND EXISTS (
+                  SELECT 1 FROM contents WHERE contents.id=entries.id
+                  AND instr(lower(body), lower(:query)) > 0
+              )))",
+        );
+        args.push(Value::Text(query.to_owned()));
+    }
+    let mut sql = String::from("FROM entries");
+    if !conditions.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+    }
+    (sql, args)
+}
+
+// 在同一个 IMMEDIATE 事务内检查并加列，避免两个窗口首次打开旧库时重复迁移。
+fn migrate_summaries(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS clip_groups (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             name TEXT NOT NULL UNIQUE COLLATE NOCASE
+         );
+         CREATE TABLE IF NOT EXISTS source_icons (
+             source TEXT PRIMARY KEY COLLATE NOCASE,
+             pixels BLOB NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS thumbnails (
+             id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+             width INTEGER NOT NULL,
+             height INTEGER NOT NULL,
+             pixels BLOB NOT NULL
+         );",
+    )?;
+    for (name, definition) in [
+        ("source", "TEXT COLLATE NOCASE NOT NULL DEFAULT '未知来源'"),
+        ("note", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "group_id",
+            "INTEGER REFERENCES clip_groups(id) ON DELETE SET NULL",
+        ),
+    ] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('entries') WHERE name=?)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            tx.execute_batch(&format!(
+                "ALTER TABLE entries ADD COLUMN {name} {definition}"
+            ))?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS by_kind_position ON entries(kind, pinned DESC, seq DESC);
+         CREATE INDEX IF NOT EXISTS by_favorite_position ON entries(pinned DESC, seq DESC)
+             WHERE favorite=1;
+         CREATE INDEX IF NOT EXISTS by_group_position ON entries(group_id, pinned DESC, seq DESC)
+             WHERE group_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS by_source ON entries(source);
+         CREATE TRIGGER IF NOT EXISTS remove_unused_icon AFTER DELETE ON entries BEGIN
+             DELETE FROM source_icons WHERE source=OLD.source
+                 AND NOT EXISTS(SELECT 1 FROM entries WHERE source=OLD.source);
+         END;
+         CREATE TRIGGER IF NOT EXISTS replace_unused_icon AFTER UPDATE OF source ON entries
+         WHEN OLD.source<>NEW.source BEGIN
+             DELETE FROM source_icons WHERE source=OLD.source
+                 AND NOT EXISTS(SELECT 1 FROM entries WHERE source=OLD.source);
+         END;",
+    )
+}
+
+fn prune(tx: &Transaction, limits: Limits) -> rusqlite::Result<()> {
+    for (kind, days) in [
+        ("text", limits.text_days),
+        ("files", limits.file_days),
+        ("image", limits.image_days),
+    ] {
+        if days > 0 {
+            tx.execute(
+                "DELETE FROM entries WHERE kind=? AND saved < unixepoch() - ? * 86400
+                 AND NOT favorite AND NOT pinned",
+                params![kind, days],
+            )?;
+        }
+        if limits.per_kind > 0 {
+            tx.execute(
+                "DELETE FROM entries WHERE id IN (
+                     SELECT id FROM entries WHERE kind=? AND NOT favorite AND NOT pinned
+                     ORDER BY seq DESC LIMIT -1 OFFSET ?
+                 )",
+                params![kind, limits.per_kind],
+            )?;
+        }
+    }
+    if limits.bytes > 0 {
+        // 保护项占用总容量，但只从最旧的普通记录开始淘汰。
+        let total: u64 = tx.query_row("SELECT total FROM byte_usage", [], |row| row.get(0))?;
+        if total > limits.bytes {
+            // 找到足够释放空间的最早截止点即停止；保护项本身超额时清空普通项。
+            tx.execute(
+                "DELETE FROM entries WHERE NOT favorite AND NOT pinned AND seq <= coalesce((
+                     SELECT seq FROM (
+                         SELECT seq, bytes, sum(bytes) OVER (ORDER BY seq) AS freed
+                         FROM entries WHERE NOT favorite AND NOT pinned
+                     ) WHERE freed - bytes < ?1 AND freed >= ?1 LIMIT 1
+                 ), (SELECT max(seq) FROM entries))",
+                [total - limits.bytes],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+// Windows 文件名不能包含换行，路径原样保存，不打开或删除原文件。
+fn validate_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    let mut size = 0;
+    for (index, path) in paths.enumerate() {
+        if index >= MAX_FILES || path.is_empty() || path.contains(['\0', '\r', '\n']) {
+            return Err("文件路径无效或数量过多".into());
+        }
+        size += path.len() + 1;
+        if size > MAX_TEXT {
+            return Err("文件路径过长".into());
+        }
+    }
+    if size == 0 {
+        return Err("文件列表为空".into());
+    }
+    Ok(())
+}
+
+fn image_size(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Err("位图尺寸无效".into());
+    }
+    let bytes = width as usize * height as usize * 4;
+    if bytes > MAX_IMAGE {
+        return Err("位图过大".into());
+    }
+    Ok(bytes)
+}
+
+fn old_preview(thumb: Option<&Bitmap>) -> bool {
+    let Some(thumb) = thumb else {
+        return true;
+    };
+    thumb.width <= OLD_THUMB_WIDTH && thumb.height <= OLD_THUMB_HEIGHT
+}
+
+// 原图已校验。等比缩小，按目标像素中心取样，不放大小图。
+fn thumbnail(bitmap: &Bitmap) -> Bitmap {
+    let scale = (THUMB_WIDTH as f64 / bitmap.width as f64)
+        .min(THUMB_HEIGHT as f64 / bitmap.height as f64)
+        .min(1.0);
+    let width = ((bitmap.width as f64 * scale).round() as u32).max(1);
+    let height = ((bitmap.height as f64 * scale).round() as u32).max(1);
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let src_y = (2 * y + 1) * bitmap.height / (2 * height);
+        for x in 0..width {
+            let src_x = (2 * x + 1) * bitmap.width / (2 * width);
+            let offset = ((src_y * bitmap.width + src_x) * 4) as usize;
+            pixels.extend_from_slice(&bitmap.pixels[offset..offset + 4]);
+        }
+    }
+    Bitmap {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn encode_png(bitmap: &Bitmap) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, bitmap.width, bitmap.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(error)?;
+    let mut stream = writer.stream_writer().map_err(error)?;
+    // 不透明 BGRA 逐行转 RGB，避免复制整张位图。
+    let mut rgb = Vec::with_capacity(bitmap.width as usize * 3);
+    for row in bitmap.pixels.chunks_exact(bitmap.width as usize * 4) {
+        rgb.clear();
+        for pixel in row.chunks_exact(4) {
+            if pixel[3] != 255 {
+                return Err("位图必须不透明".into());
+            }
+            rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+        }
+        stream.write_all(&rgb).map_err(error)?;
+    }
+    stream.finish().map_err(error)?;
+    writer.finish().map_err(error)?;
+    if bytes.len() > MAX_IMAGE {
+        return Err("压缩图片过大".into());
+    }
+    Ok(bytes)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<Bitmap, String> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_limits(png::Limits {
+        bytes: 4 * 1024 * 1024,
+    });
+    let info = decoder.read_header_info().map_err(error)?;
+    let (width, height) = (info.width, info.height);
+    let size = image_size(width, height)?;
+    if info.color_type != png::ColorType::Rgb
+        || info.bit_depth != png::BitDepth::Eight
+        || info.interlaced
+    {
+        return Err("图片格式错误".into());
+    }
+    let mut reader = decoder.read_info().map_err(error)?;
+    let mut pixels = Vec::with_capacity(size);
+    while let Some(row) = reader.next_row().map_err(error)? {
+        for rgb in row.data().chunks_exact(3) {
+            pixels.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+        }
+    }
+    reader.finish().map_err(error)?;
+    if pixels.len() != size {
+        return Err("图片数据不完整".into());
+    }
+    Ok(Bitmap {
+        width,
+        height,
+        pixels,
+    })
+}
