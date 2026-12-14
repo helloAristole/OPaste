@@ -1,3 +1,26 @@
 #pragma code_page(65001)
 1 ICON "assets/opaste.ico"
 2 ICON "assets/paused.ico"
+
+1 VERSIONINFO
+FILEVERSION @FILE_VERSION@
+PRODUCTVERSION @FILE_VERSION@
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "ProductName", "OPaste\0"
+            VALUE "FileDescription", "OPaste 剪贴板与截图工具\0"
+            VALUE "OriginalFilename", "opaste.exe\0"
+            VALUE "FileVersion", "@VERSION@\0"
+            VALUE "ProductVersion", "@VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

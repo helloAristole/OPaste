@@ -13,7 +13,9 @@ mod view;
 use crate::history::History;
 use opaste::{wide, Filter};
 use paint::Paint;
+pub(crate) use preview::PreviewTarget;
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use view::Hit;
 pub(crate) use view::View;
@@ -44,6 +46,7 @@ pub enum Action {
     Stick(i64),
     Copy(i64),
     Ocr(i64),
+    CopySelection,
 }
 
 pub(super) const PASTE: usize = 20;
@@ -59,6 +62,7 @@ const ACTIVATION: u32 = WM_APP + 11;
 const CLOSE: u32 = WM_APP + 12;
 const SEARCH: usize = 1;
 const PREVIEW: usize = 2;
+const HIDE_PREVIEW: usize = 3;
 const MOUSE_LEAVE: u32 = 0x02a3;
 const DEFAULT_WIDTH: i32 = 440;
 const DEFAULT_HEIGHT: i32 = 760;
@@ -72,6 +76,8 @@ thread_local! {
     static VIEW: Cell<*mut View> = const { Cell::new(std::ptr::null_mut()) };
     static SHOWN: Cell<usize> = const { Cell::new(1) };
     static PANEL_SIZE: Cell<Option<(i32, i32, i32)>> = const { Cell::new(None) };
+    static SIZE_FILE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    static RESIZING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct Window {
@@ -86,11 +92,14 @@ pub struct Window {
     last_click: Option<i64>,
     preview_id: Option<i64>,
     preview: Option<preview::Preview>,
+    prompt: Option<prompt::Dialog>,
 }
 
 impl Drop for Window {
     fn drop(&mut self) {
         self.dismiss_preview();
+        self.prompt = None;
+        RESIZING.set(false);
         VIEW.set(null_mut());
         unsafe {
             if !self.hwnd.is_null() {
@@ -136,6 +145,7 @@ impl Window {
                 last_click: None,
                 preview_id: None,
                 preview: None,
+                prompt: None,
             };
             let mut cursor = POINT::default();
             // 自检使用固定坐标，不依赖当前鼠标位置。
@@ -200,12 +210,7 @@ impl Window {
                 return Err("无法创建搜索框".into());
             }
             SendMessageW(window.edit, EM_SETLIMITTEXT, 1024, 0);
-            SendMessageW(
-                window.edit,
-                EM_SETCUEBANNER,
-                1,
-                w!("搜索剪贴板...") as isize,
-            );
+            SendMessageW(window.edit, EM_SETCUEBANNER, 1, w!("搜索剪贴板") as isize);
             window.layout()?;
             VIEW.set(std::ptr::from_mut(&mut *window.view));
             Ok(window)
@@ -214,6 +219,10 @@ impl Window {
 
     pub fn activate(&mut self, target: HWND) {
         CLICK_TARGET.take();
+        if let Some(dialog) = &self.prompt {
+            dialog.activate();
+            return;
+        }
         if target != self.hwnd && !target.is_null() {
             self.target = target;
         }
@@ -246,8 +255,49 @@ impl Window {
         Ok(())
     }
 
+    pub fn set_recording(&mut self, enabled: bool) {
+        if self.view.recording != enabled {
+            self.view.recording = enabled;
+            self.redraw();
+        }
+    }
+
     pub fn pinned(&self) -> bool {
-        self.view.pinned
+        // 输入期间临时保留面板，不改变用户的固定开关。
+        self.view.pinned || self.prompt.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn simulate_note_during_capture(&mut self, db: &mut History, id: i64) {
+        let dialog = prompt::Dialog::hidden(self.hwnd, prompt::Purpose::Note(id), "草稿").unwrap();
+        let hwnd = dialog.hwnd;
+        self.prompt = Some(dialog);
+        let hotkey = MSG {
+            hwnd: HWND_MESSAGE,
+            message: WM_HOTKEY,
+            ..MSG::default()
+        };
+        assert!(!self.owns(&hotkey));
+        let inactive = MSG {
+            hwnd: self.hwnd,
+            message: ACTIVATION,
+            wParam: WM_ACTIVATEAPP as usize,
+            ..MSG::default()
+        };
+        assert_ne!(self.handle(&inactive, db).unwrap(), Action::Close);
+        db.save(&opaste::Clip::Text("截图识别结果".into())).unwrap();
+        self.refresh(db).unwrap();
+        self.view.selected = 0;
+        let submit = MSG {
+            hwnd,
+            message: prompt::RESULT,
+            wParam: IDOK as usize,
+            ..MSG::default()
+        };
+        assert!(self.owns(&submit));
+        assert_eq!(self.handle(&submit, db).unwrap(), Action::Handled);
+        assert!(self.prompt.is_none());
     }
 
     #[cfg(test)]
@@ -260,6 +310,17 @@ impl Window {
     #[allow(dead_code)]
     pub(crate) fn resize_to(&self, width: i32, height: i32) {
         unsafe {
+            let mut rect = RECT {
+                right: width,
+                bottom: height,
+                ..Default::default()
+            };
+            SendMessageW(
+                self.hwnd,
+                WM_SIZING,
+                WMSZ_BOTTOMRIGHT as usize,
+                (&mut rect as *mut RECT) as isize,
+            );
             SetWindowPos(
                 self.hwnd,
                 null_mut(),
@@ -269,6 +330,7 @@ impl Window {
                 height,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            SendMessageW(self.hwnd, WM_EXITSIZEMOVE, 0, 0);
         }
     }
 
@@ -284,7 +346,14 @@ impl Window {
     }
 
     pub fn owns(&self, msg: &MSG) -> bool {
-        msg.hwnd == self.hwnd || msg.hwnd == self.edit
+        msg.hwnd == self.hwnd
+            || msg.hwnd == self.edit
+            || self
+                .prompt
+                .as_ref()
+                .is_some_and(|dialog| dialog.owns(msg.hwnd))
+            || (msg.message == WM_RBUTTONUP
+                && self.preview.as_ref().is_some_and(|p| p.hwnd == msg.hwnd))
     }
 
     fn search(&mut self, db: &History) -> Result<(), String> {
@@ -323,8 +392,23 @@ impl Window {
             };
             unsafe { TrackMouseEvent(&mut track) };
         }
-        self.dismiss_preview();
         self.view.hover = hit;
+        if let Some(preview) = &self.preview {
+            if hit
+                .row()
+                .is_some_and(|i| self.view.rows[i].id == preview.id)
+            {
+                unsafe { KillTimer(self.hwnd, HIDE_PREVIEW) };
+                self.redraw();
+                return;
+            }
+            // 留出穿过卡片边距的时间，回到同一张图时不重新解码。
+            if hit == Hit::Nothing && unsafe { SetTimer(self.hwnd, HIDE_PREVIEW, 250, None) } != 0 {
+                self.redraw();
+                return;
+            }
+        }
+        self.dismiss_preview();
         if let Hit::Row(i) = hit {
             let row = &self.view.rows[i];
             // 快速划过列表时不读原图。延迟期间记录可能重排，因此只记 ID。
@@ -337,6 +421,9 @@ impl Window {
     }
 
     fn dismiss_preview(&mut self) {
+        if self.preview.is_some() {
+            unsafe { KillTimer(self.hwnd, HIDE_PREVIEW) };
+        }
         if self.preview_id.take().is_some() {
             unsafe { KillTimer(self.hwnd, PREVIEW) };
         }
@@ -365,13 +452,79 @@ impl Window {
             return Ok(());
         }
         if let opaste::Clip::Image(image) = db.get(id)? {
-            self.preview = Some(preview::Preview::show(self.hwnd, cursor, &image)?);
+            let card =
+                FRAME.with_borrow(|frame| frame.as_ref().map(|p| p.card(i - self.view.first)));
+            if let Some(card) = card {
+                self.preview = Some(preview::Preview::show(self.hwnd, id, card, cursor, image)?);
+            }
         }
         Ok(())
     }
 
+    pub(crate) fn preview_request(&mut self) -> Option<(PreviewTarget, opaste::Bitmap)> {
+        self.preview.as_mut()?.request()
+    }
+
+    pub(crate) fn pending_thumbnails(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.view.outdated)
+    }
+
+    pub(crate) fn update_thumbnail(&mut self, id: i64, image: opaste::Bitmap) {
+        // 翻页、搜索和新复制都会改变行号；按 ID 回填，不能打断正在拖选的预览。
+        self.view.outdated.retain(|&pending| pending != id);
+        if let Some(index) = self.view.rows.iter().position(|row| row.id == id) {
+            self.view.rows[index].thumbnail = Some(image);
+            if (self.view.first..self.view.first + self.visible).contains(&index) {
+                self.redraw();
+            }
+        }
+    }
+
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        self.preview.as_ref()?.selected()
+    }
+
     pub fn handle(&mut self, msg: &MSG, db: &mut History) -> Result<Action, String> {
         self.visible = SHOWN.get();
+        if let Some(dialog) = &self.prompt {
+            if dialog.owns(msg.hwnd) {
+                if msg.hwnd == dialog.hwnd && msg.message == prompt::RESULT {
+                    self.finish_prompt(db, msg.wParam == IDOK as usize)?;
+                    return Ok(Action::Handled);
+                }
+                if unsafe { IsDialogMessageW(dialog.hwnd, msg) } != 0 {
+                    return Ok(Action::Handled);
+                }
+                return Ok(Action::Dispatch);
+            }
+        }
+        if let Some(preview) = &self.preview {
+            // 悬停不会改变列表选中项，复制必须始终使用预览自己的记录 ID。
+            if msg.message == WM_RBUTTONUP && msg.hwnd == preview.hwnd {
+                self.pending = None;
+                return self.preview_menu(preview, msg.pt);
+            }
+            if msg.message == WM_KEYDOWN && unsafe { GetForegroundWindow() } == self.hwnd {
+                let key = msg.wParam as u16;
+                if matches!(key, VK_CONTROL | VK_SHIFT) {
+                    return Ok(Action::Dispatch);
+                }
+                if matches!(key, VK_A | VK_C)
+                    && unsafe { GetKeyState(VK_CONTROL as i32) } < 0
+                    && (preview.has_selection() || preview.contains(msg.pt))
+                {
+                    self.pending = None;
+                    if key == VK_A {
+                        preview.select_all();
+                        return Ok(Action::Handled);
+                    }
+                    if preview.has_selection() {
+                        return Ok(Action::CopySelection);
+                    }
+                    return Ok(Action::Handled);
+                }
+            }
+        }
         if matches!(
             msg.message,
             WM_KEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MOUSEWHEEL | ACTIVATION | RESCALE
@@ -385,7 +538,13 @@ impl Window {
             }
         }
         if let Some(target) = CLICK_TARGET.take() {
-            self.target = target;
+            if !self
+                .prompt
+                .as_ref()
+                .is_some_and(|dialog| dialog.owns(target))
+            {
+                self.target = target;
+            }
         }
         if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MOUSEWHEEL) {
             self.pending = None;
@@ -403,6 +562,17 @@ impl Window {
             RESCALE => self.layout()?,
             WM_TIMER if msg.wParam == SEARCH => self.search(db)?,
             WM_TIMER if msg.wParam == PREVIEW => self.show_preview(db)?,
+            WM_TIMER if msg.wParam == HIDE_PREVIEW => {
+                // 离开面板后收不到移动消息，只在这段时间检查鼠标是否还在大图上。
+                if self.view.hover == Hit::Nothing {
+                    let mut cursor = POINT::default();
+                    if unsafe { GetCursorPos(&mut cursor) } == 0
+                        || !self.preview.as_ref().is_some_and(|p| p.contains(cursor))
+                    {
+                        self.dismiss_preview();
+                    }
+                }
+            }
             WM_MOUSEMOVE if msg.hwnd == self.hwnd => {
                 self.hover(self.hit(msg.lParam));
             }
@@ -432,6 +602,13 @@ impl Window {
                     || unsafe { GetForegroundWindow() } != self.hwnd
                 {
                     return Ok(Action::Handled);
+                }
+                if msg.message == WM_RBUTTONDOWN {
+                    if let Hit::Filter(Filter::Group(id)) = hit {
+                        self.hover(Hit::Nothing);
+                        self.group_menu(db, id)?;
+                        return Ok(Action::Handled);
+                    }
                 }
                 if let Some(i) = hit.row() {
                     self.view.selected = i;
@@ -482,6 +659,13 @@ impl Window {
         }
         let list = msg.hwnd == self.hwnd;
         match key {
+            VK_ESCAPE if unsafe { GetWindowTextLengthW(self.edit) } > 0 => {
+                unsafe {
+                    SetWindowTextW(self.edit, w!(""));
+                    SetFocus(self.edit);
+                }
+                self.search(db)?;
+            }
             VK_ESCAPE => return Ok(Action::Close),
             VK_F if ctrl => unsafe {
                 SetFocus(self.edit);
@@ -589,8 +773,7 @@ impl Window {
             Hit::Favorite(_) => return Ok(self.action(FAVORITE)),
             Hit::Pin(_) => return Ok(self.action(PIN)),
             Hit::Delete(_) => return Ok(self.action(DELETE)),
-            Hit::Groups => self.groups(db, false)?,
-            Hit::AddGroup => self.new_group(db, false)?,
+            Hit::AddGroup => self.new_group(false)?,
             Hit::More => return self.more(db),
             Hit::Help => self.help(),
             Hit::Nothing => {}
@@ -606,12 +789,43 @@ pub(super) fn minimum_size(dpi: i32) -> (i32, i32) {
     (MIN_WIDTH * dpi / 96, 360 * dpi / 96)
 }
 
+pub(crate) fn load_panel_size(dir: &Path) {
+    let path = dir.join("panel-size.txt");
+    PANEL_SIZE.set(None);
+    let saved = std::fs::read_to_string(&path);
+    SIZE_FILE.replace(Some(path));
+    let Ok(saved) = saved else { return };
+    let mut fields = saved.split_whitespace().map(str::parse::<i32>);
+    if let (Some(Ok(width)), Some(Ok(height)), Some(Ok(dpi)), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    {
+        remember_panel_size(width, height, dpi);
+    }
+}
+
 pub(super) fn remember_panel_size(width: i32, height: i32, dpi: i32) {
+    if !(96..=960).contains(&dpi) || width > 32767 || height > 32767 {
+        return;
+    }
     let (min_width, min_height) = minimum_size(dpi);
     if width < min_width || height < min_height {
         return;
     }
-    PANEL_SIZE.set(Some((width, height, dpi.max(1))));
+    PANEL_SIZE.set(Some((width, height, dpi)));
+}
+
+fn save_panel_size(width: i32, height: i32, dpi: i32) {
+    remember_panel_size(width, height, dpi);
+    if PANEL_SIZE.get() != Some((width, height, dpi)) {
+        return;
+    }
+    SIZE_FILE.with_borrow(|file| {
+        if let Some(path) = file {
+            if let Err(error) = std::fs::write(path, format!("{width} {height} {dpi}\n")) {
+                eprintln!("保存历史面板尺寸失败：{error}");
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -672,10 +886,6 @@ fn relayout(hwnd: HWND, view: &mut View) -> Result<usize, String> {
         frame.render(view);
         FRAME.replace(Some(frame));
         SHOWN.set(visible);
-        let mut outer = RECT::default();
-        if GetWindowRect(hwnd, &mut outer) != 0 {
-            remember_panel_size(outer.right - outer.left, outer.bottom - outer.top, dpi);
-        }
         InvalidateRect(hwnd, null(), 0);
         Ok(visible)
     }
@@ -788,6 +998,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     x: max_width,
                     y: max_height,
                 };
+            }
+            0
+        }
+        WM_SIZING => {
+            RESIZING.set(true);
+            1
+        }
+        WM_EXITSIZEMOVE => {
+            // 移动窗口、切换 DPI 或临时适配小屏都不应覆盖用户拖出的尺寸。
+            let mut bounds = RECT::default();
+            if RESIZING.take() && unsafe { GetWindowRect(hwnd, &mut bounds) } != 0 {
+                let dpi = unsafe { GetDpiForWindow(hwnd) as i32 }.max(96);
+                save_panel_size(bounds.right - bounds.left, bounds.bottom - bounds.top, dpi);
             }
             0
         }

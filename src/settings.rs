@@ -80,22 +80,41 @@ impl Settings {
         if parse(output.as_bytes())? != *self {
             return Err("无法无损保存设置，请检查输入。".into());
         }
-        // 写完并同步临时文件再替换，磁盘满或写入中断时不截断原配置。
-        let temp = dir.join(format!("settings.{}.tmp", std::process::id()));
-        let file = fs::File::create_new(&temp).map_err(|e| format!("无法创建临时配置：{e}"))?;
-        let result = (|| -> std::io::Result<()> {
-            let mut file = file;
-            file.write_all(output.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, &path)
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(temp);
-            return Err(format!("无法保存设置：{e}"));
-        }
-        Ok(())
+        save_file(&path, &output)
     }
+}
+
+pub fn load_arrow_size(dir: &Path) -> i32 {
+    fs::read_to_string(dir.join("arrow-size.txt"))
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|size| (1..=50).contains(size))
+        .unwrap_or(3)
+}
+
+pub fn save_arrow_size(dir: &Path, size: i32) -> Result<(), String> {
+    if !(1..=50).contains(&size) {
+        return Err("箭头粗细应为 1 至 50 像素".into());
+    }
+    save_file(&dir.join("arrow-size.txt"), &size.to_string())
+}
+
+// 写完并同步临时文件再替换，磁盘满或写入中断时不截断原配置。
+fn save_file(path: &Path, output: &str) -> Result<(), String> {
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let file = fs::File::create_new(&temp).map_err(|e| format!("无法创建临时配置：{e}"))?;
+    let result = (|| -> std::io::Result<()> {
+        let mut file = file;
+        file.write_all(output.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(temp);
+        return Err(format!("无法保存设置：{e}"));
+    }
+    Ok(())
 }
 
 pub fn load(dir: &Path) -> Result<Settings, String> {

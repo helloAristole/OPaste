@@ -1,5 +1,5 @@
 use opaste::wide;
-use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 use super::editor::*;
@@ -25,9 +25,12 @@ const BUTTONS: &[(&str, Action)] = &[
     ),
     ("文字  T / Shift+8", Action::Tool(Tool::Text)),
     ("序号  N / Shift+4", Action::Tool(Tool::Number)),
-    ("马赛克  M / Shift+7", Action::Tool(Tool::Mosaic)),
-    ("撤销  Ctrl+Z", Action::Undo),
-    ("重做  Ctrl+Y", Action::Redo),
+    (
+        "马赛克  M / Shift+7  ·  可框选或涂抹",
+        Action::Tool(Tool::Mosaic),
+    ),
+    ("撤销上一个标注  Ctrl+Z", Action::Undo),
+    ("恢复刚撤销的标注  Ctrl+Y", Action::Redo),
     ("取色  I", Action::Tool(Tool::Picker)),
     ("长截图  L", Action::Long),
     ("文字识别  O  ·  结果显示在右侧", Action::Ocr),
@@ -50,6 +53,14 @@ const STYLES: &[(&str, Action)] = &[
     ("细", Action::Weight(1)),
     ("中", Action::Weight(3)),
     ("粗", Action::Weight(5)),
+];
+
+const MOSAIC: &[(&str, Action)] = &[
+    ("小色块  8 px", Action::MosaicBlock(8)),
+    ("中色块  16 px", Action::MosaicBlock(16)),
+    ("大色块  28 px", Action::MosaicBlock(28)),
+    ("框选", Action::MosaicBrush(false)),
+    ("涂抹", Action::MosaicBrush(true)),
 ];
 
 const WHITE: u32 = 0xffffff;
@@ -234,12 +245,19 @@ impl Toolbar {
         let below = y >= selection.bottom;
         let mut stack = main.area;
         let mut palette = None;
-        if editor.tool.has_style() {
+        let options = if editor.tool == Tool::Mosaic {
+            Some(MOSAIC)
+        } else if editor.tool.has_style() {
+            Some(STYLES)
+        } else {
+            None
+        };
+        if let Some(options) = options {
             let index = BUTTONS
                 .iter()
                 .position(|&(_, action)| action == Action::Tool(editor.tool))?;
             let anchor = center(main.button(index));
-            let count = STYLES.len() as i32;
+            let count = options.len() as i32;
             let room = (screen.bottom - stack.bottom).max(stack.top - screen.top);
             // 极窄屏优先保留全部按钮，数值退到选区尺寸旁。
             let readout = if screen.width() >= self.px(280) {
@@ -258,9 +276,13 @@ impl Toolbar {
                 let y = adjacent_y(stack, screen, height, pad, below)?;
                 palette = Some(Panel {
                     area: Area::new(x, y, x + width, y + height),
-                    items: STYLES,
-                    dividers: &[8],
-                    wrap: STYLES.len(),
+                    items: options,
+                    dividers: if editor.tool == Tool::Mosaic {
+                        &[3]
+                    } else {
+                        &[8]
+                    },
+                    wrap: options.len(),
                     cell: step,
                     pad,
                 });
@@ -365,11 +387,15 @@ impl Toolbar {
                 self.paint_panel(dc, editor, panel);
             }
             if let Some(panel) = layout.palette {
-                let last = panel.button(STYLES.len() - 1);
+                let last = panel.button(panel.items.len() - 1);
                 let right = panel.area.right - panel.pad;
                 if right > last.right {
                     let readout = Area::new(last.right + panel.pad, last.top, right, last.bottom);
-                    let value = format!("{} px  ·  {}%", editor.size(), editor.opacity);
+                    let value = if editor.tool == Tool::Mosaic {
+                        format!("色块 {} px", editor.mosaic_block)
+                    } else {
+                        format!("{} px  ·  {}%", editor.size(), editor.opacity)
+                    };
                     badge(dc, readout, &value);
                 }
             }
@@ -496,7 +522,9 @@ impl Toolbar {
             }
             let active = action == Action::Tool(editor.tool)
                 || matches!(action, Action::Weight(w) if editor.tool.preset(w) == editor.size())
-                || action == Action::Color(editor.color);
+                || action == Action::Color(editor.color)
+                || matches!(action, Action::MosaicBlock(size) if size == editor.mosaic_block)
+                || matches!(action, Action::MosaicBrush(brush) if brush == editor.mosaic_brush);
             let highlight = active || button.contains(editor.cursor);
             if highlight {
                 rounded(dc, inset(button, 1), pad * 3, TINT);
@@ -515,6 +543,47 @@ impl Toolbar {
                     let r = ((weight + 1) * panel.cell / 24).max(1);
                     SetDCBrushColor(dc, if highlight { BLUE } else { INK });
                     Ellipse(dc, c.x - r, c.y - r, c.x + r + 1, c.y + r + 1);
+                }
+                Action::MosaicBlock(size) => {
+                    let r = match size {
+                        8 => panel.cell / 10,
+                        16 => panel.cell / 6,
+                        _ => panel.cell / 4,
+                    }
+                    .max(2);
+                    SetDCBrushColor(dc, if highlight { BLUE } else { INK });
+                    Ellipse(dc, c.x - r, c.y - r, c.x + r + 1, c.y + r + 1);
+                }
+                Action::MosaicBrush(brush) => {
+                    SetDCPenColor(dc, if highlight { BLUE } else { INK });
+                    SelectObject(dc, GetStockObject(DC_PEN));
+                    SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    let s = panel.cell / 3;
+                    if brush {
+                        let wave = [
+                            POINT {
+                                x: c.x - s,
+                                y: c.y + s / 2,
+                            },
+                            POINT {
+                                x: c.x - s / 3,
+                                y: c.y - s,
+                            },
+                            POINT {
+                                x: c.x + s / 3,
+                                y: c.y + s,
+                            },
+                            POINT {
+                                x: c.x + s,
+                                y: c.y - s / 2,
+                            },
+                        ];
+                        PolyBezier(dc, wave.as_ptr(), 4);
+                    } else {
+                        Rectangle(dc, c.x - s, c.y - s, c.x + s, c.y + s);
+                    }
+                    SelectObject(dc, GetStockObject(NULL_PEN));
+                    SelectObject(dc, GetStockObject(DC_BRUSH));
                 }
                 _ => self.icons.paint(dc, index, button, highlight),
             }

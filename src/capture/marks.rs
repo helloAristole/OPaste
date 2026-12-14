@@ -29,14 +29,14 @@ unsafe fn with_owned_object(dc: HDC, object: HGDIOBJ, draw: impl FnOnce() -> boo
     DeleteObject(object) != 0 && restored && ok
 }
 
-pub(super) unsafe fn draw(dc: HDC, area: Area, editor: &Editor, thumbnail: &Dib) -> bool {
+pub(super) unsafe fn draw(dc: HDC, area: Area, editor: &Editor, source: &Dib) -> bool {
     if editor.marks.is_empty() && editor.draft.is_none() {
         return true;
     }
     clipped(dc, area, || {
         // 移动中的标注已从 marks 暂时移入 draft；选区草稿只参与裁剪。
         for mark in editor.marks.iter().chain(&editor.draft) {
-            let paint = || draw_mark(dc, mark, editor.screen, thumbnail);
+            let paint = || draw_mark(dc, mark, editor.screen, source);
             // 马赛克始终直接覆盖背景，不允许参与透明混合。
             let ok = if mark.tool.has_style() && mark.opacity < 100 {
                 draw_translucent(dc, mark, editor.screen, paint)
@@ -104,27 +104,118 @@ unsafe fn draw_translucent(dc: HDC, mark: &Mark, screen: Area, paint: impl Fn() 
     true
 }
 
-unsafe fn draw_mark(dc: HDC, mark: &Mark, screen: Area, thumbnail: &Dib) -> bool {
+unsafe fn draw_mosaic(dc: HDC, mark: &Mark, screen: Area, source: &Dib) -> bool {
+    let block = mark.weight.clamp(4, 64);
+    let radius = (block / 2).max(1);
+    let mut area = if mark.path.is_empty() {
+        Area::between(mark.start, mark.end)
+    } else {
+        let mut bounds = mark.bounds();
+        bounds.left -= radius;
+        bounds.top -= radius;
+        bounds.right += radius;
+        bounds.bottom += radius;
+        bounds
+    };
+    area.left = area.left.max(screen.left).max(0);
+    area.top = area.top.max(screen.top).max(0);
+    area.right = area.right.min(screen.right).min(source.width);
+    area.bottom = area.bottom.min(screen.bottom).min(source.height);
+    if area.width() < 1 || area.height() < 1 {
+        return true;
+    }
+    // 色块对齐整张画面，移动框选范围时格子不会跳动。
+    let grid_left = area.left - area.left.rem_euclid(block);
+    let grid_top = area.top - area.top.rem_euclid(block);
+    let cols = ((area.right - grid_left + block - 1) / block).max(1);
+    let rows = ((area.bottom - grid_top + block - 1) / block).max(1);
+    let Ok(small) = super::Dib::new(cols, rows) else {
+        return false;
+    };
+    // 每格按原图实际像素求均值。默认缩小模式会把白底上的细黑线扩成整格黑色。
+    let pixels = source.pixels();
+    let stride = source.width as usize * 4;
+    for row in 0..rows {
+        let top = grid_top + row * block;
+        let bottom = (top + block).min(source.height);
+        for col in 0..cols {
+            let left = grid_left + col * block;
+            let right = (left + block).min(source.width);
+            let mut sum = [0u32; 3];
+            for y in top..bottom {
+                let start = y as usize * stride;
+                let line = &pixels[start + left as usize * 4..start + right as usize * 4];
+                for pixel in line.chunks_exact(4) {
+                    sum[0] += u32::from(pixel[0]);
+                    sum[1] += u32::from(pixel[1]);
+                    sum[2] += u32::from(pixel[2]);
+                }
+            }
+            let count = ((right - left) * (bottom - top)) as u32;
+            let [b, g, r] = sum.map(|value| ((value + count / 2) / count) as u8);
+            let offset = (row * cols + col) as usize * 4;
+            small
+                .bits
+                .add(offset)
+                .copy_from_nonoverlapping([b, g, r, 255].as_ptr(), 4);
+        }
+    }
+    super::with_saved_dc(dc, || {
+        SetStretchBltMode(dc, COLORONCOLOR);
+        if mark.path.is_empty() {
+            if IntersectClipRect(dc, area.left, area.top, area.right, area.bottom) == RGN_ERROR {
+                return false;
+            }
+        } else {
+            if BeginPath(dc) == 0 {
+                return false;
+            }
+            let stamp = |x, y| Ellipse(dc, x - radius, y - radius, x + radius, y + radius) != 0;
+            if !stamp(mark.path[0].x, mark.path[0].y) {
+                return false;
+            }
+            // 鼠标消息可能跨过多个色块，沿线补齐圆形笔触。
+            for pair in mark.path.windows(2) {
+                let from = pair[0];
+                let dx = pair[1].x - from.x;
+                let dy = pair[1].y - from.y;
+                let spacing = radius / 2;
+                let steps = (dx.abs().max(dy.abs()) + spacing - 1) / spacing;
+                for i in 1..=steps {
+                    if !stamp(from.x + dx * i / steps, from.y + dy * i / steps) {
+                        return false;
+                    }
+                }
+            }
+            // 重叠的圆要用绕数规则合并，交替填充会在交叉处挖空。
+            if EndPath(dc) == 0
+                || SetPolyFillMode(dc, WINDING) == 0
+                || SelectClipPath(dc, RGN_AND) == 0
+            {
+                return false;
+            }
+        }
+        StretchBlt(
+            dc,
+            grid_left,
+            grid_top,
+            cols * block,
+            rows * block,
+            small.dc,
+            0,
+            0,
+            cols,
+            rows,
+            SRCCOPY,
+        ) != 0
+    })
+}
+
+unsafe fn draw_mark(dc: HDC, mark: &Mark, screen: Area, source: &Dib) -> bool {
     let area = Area::between(mark.start, mark.end);
     match mark.tool {
         Tool::Select | Tool::Picker => true,
-        Tool::Mosaic => clipped(dc, area, || {
-            // 固定采样网格，只通过裁剪控制范围，拖动或局部重绘时色块不跳动。
-            SetStretchBltMode(dc, COLORONCOLOR) != 0
-                && StretchBlt(
-                    dc,
-                    0,
-                    0,
-                    screen.width(),
-                    screen.height(),
-                    thumbnail.dc,
-                    0,
-                    0,
-                    thumbnail.width,
-                    thumbnail.height - 1,
-                    SRCCOPY,
-                ) != 0
-        }),
+        Tool::Mosaic => draw_mosaic(dc, mark, screen, source),
         Tool::Text | Tool::Number => draw_label(dc, mark, screen),
         Tool::Arrow => draw_arrow(dc, mark),
         Tool::Pen if mark.path.len() < 2 => {

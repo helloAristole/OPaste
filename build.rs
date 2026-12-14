@@ -29,11 +29,25 @@ fn main() {
     }
     // 原生 EDIT 的空输入提示需要 Windows 公共控件 v6。
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-        let res = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("icons.res");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let res = out.join("icons.res");
+        // 设置页、文件属性与交付包共用 Cargo 中的版本号。
+        let version = format!(
+            "{},{},{},0",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH")
+        );
+        let script = out.join("opaste.rc");
+        let resources = fs::read_to_string("assets/icons.rc")
+            .expect("读取资源模板失败")
+            .replace("@FILE_VERSION@", &version)
+            .replace("@VERSION@", env!("CARGO_PKG_VERSION"));
+        fs::write(&script, resources).expect("生成 Windows 版本资源失败");
         let status = Command::new(resource_compiler())
             .args(["/nologo", "/fo"])
             .arg(&res)
-            .arg("assets/icons.rc")
+            .arg(&script)
             .status()
             .expect("无法启动 Windows SDK 的 rc.exe，可通过 RC 指定完整路径");
         assert!(status.success(), "窗口和图标资源编译失败");

@@ -151,14 +151,15 @@ impl Window {
                 std::ptr::from_ref(&round).cast(),
                 size_of::<i32>() as u32,
             );
-            let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-            let chrome = Box::new(Chrome::new(dpi, 0)?);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(chrome) as isize);
             let window = Self {
                 hwnd,
                 class,
                 startup_command: None,
             };
+            // 先让 Window 接管句柄，字体或图标创建失败时也会销毁窗口并注销窗口类。
+            let dpi = fitted_dpi(GetDpiForWindow(hwnd).max(96) as i32, work_area(hwnd));
+            let chrome = Box::new(Chrome::new(dpi, 0)?);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(chrome) as isize);
             window.controls()?;
             window.arrange(true);
             window.set_recording(recording);
@@ -719,16 +720,32 @@ fn is_edit(id: i32) -> bool {
         )
 }
 
-unsafe fn layout_window(hwnd: HWND, center: bool) {
-    let look = chrome(hwnd);
-    let dpi = look.dpi;
-    let form = form(dpi, look.section.get());
+unsafe fn work_area(hwnd: HWND) -> RECT {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
-    let work = info.rcWork;
+    info.rcWork
+}
+
+fn fitted_dpi(dpi: i32, work: RECT) -> i32 {
+    let width = work.right - work.left;
+    let height = work.bottom - work.top;
+    if width <= 0 || height <= 0 {
+        return dpi;
+    }
+    // 高缩放笔记本上按工作区收紧整套布局，避免底部的保存按钮落在任务栏下方。
+    dpi.min((width - 24) * 96 / 900)
+        .min((height - 24) * 96 / 620)
+        .max(1)
+}
+
+unsafe fn layout_window(hwnd: HWND, center: bool) {
+    let look = chrome(hwnd);
+    let dpi = look.dpi;
+    let form = form(dpi, look.section.get());
+    let work = work_area(hwnd);
     let (x, y) = if center {
         (
             work.left + (work.right - work.left - form.size.0) / 2,
@@ -737,7 +754,14 @@ unsafe fn layout_window(hwnd: HWND, center: bool) {
     } else {
         let mut current = RECT::default();
         GetWindowRect(hwnd, &mut current);
-        (current.left, current.top)
+        (
+            current
+                .left
+                .clamp(work.left, (work.right - form.size.0).max(work.left)),
+            current
+                .top
+                .clamp(work.top, (work.bottom - form.size.1).max(work.top)),
+        )
     };
     SetWindowPos(
         hwnd,
@@ -869,13 +893,15 @@ fn key_modifier(control: RECT, dpi: i32) -> RECT {
     area
 }
 
-unsafe fn paint(hwnd: HWND, target: HDC) {
-    let chrome = chrome(hwnd);
-    let p = |v| px(chrome.dpi, v);
-    let page = chrome.section.get();
-    let form = form(chrome.dpi, page);
-    let (width, height) = form.size;
+// 页面和按钮共用同一分配路径；资源不足时释放已成功创建的部分。
+unsafe fn buffer(target: HDC, width: i32, height: i32) -> Option<(HDC, HBITMAP, *mut u32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
     let mem = CreateCompatibleDC(target);
+    if mem.is_null() {
+        return None;
+    }
     let mut bits = null_mut();
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -889,11 +915,26 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         ..Default::default()
     };
     let bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if mem.is_null() || bitmap.is_null() {
+    if bitmap.is_null() || bits.is_null() || SelectObject(mem, bitmap).is_null() {
+        DeleteDC(mem);
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        return None;
+    }
+    Some((mem, bitmap, bits.cast()))
+}
+
+unsafe fn paint(hwnd: HWND, target: HDC) {
+    let chrome = chrome(hwnd);
+    let p = |v| px(chrome.dpi, v);
+    let page = chrome.section.get();
+    let form = form(chrome.dpi, page);
+    let (width, height) = form.size;
+    let Some((mem, bitmap, bits)) = buffer(target, width, height) else {
         FillRect(target, &rect(0, 0, width, height), chrome.white);
         return;
-    }
-    SelectObject(mem, bitmap);
+    };
     let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
     pixels.fill(PAGE);
     let side = p(SIDE);
@@ -1025,6 +1066,38 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         NAV[page as usize].2,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
+    // 在操作旁给出直接可用的提示，避免用户在多个页面之间找说明。
+    let tip = match page {
+        0 if status == "正在记录" => "暂停后仍可查看已有记录，恢复时不会补录暂停期间的内容。",
+        0 => "记录已暂停。截图和贴图仍可使用，已有记录不会被删除。",
+        1 => "快捷键冲突时，可从系统托盘右键菜单重新打开设置。",
+        2 => "框选后，按 L 截长图，按 O 识别文字，按 Ctrl + T 贴到桌面。",
+        3 => "按住 Alt 拖动贴图，滚轮缩放。按 E 切换选字，选中后按 Ctrl + C 复制。",
+        _ => "",
+    };
+    if !tip.is_empty() {
+        text(
+            mem,
+            chrome.small,
+            MUTED,
+            rect(
+                form.card.left + p(2),
+                form.card.bottom + p(16),
+                form.card.right - form.card.left - p(4),
+                p(30),
+            ),
+            tip,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+    text(
+        mem,
+        chrome.small,
+        MUTED,
+        rect(form.card.left, p(566), p(350), p(36)),
+        concat!("OPaste  ", env!("CARGO_PKG_VERSION"), "   ·   Windows"),
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
     for row in &form.rows {
         let key = KEYS.contains(&row.id);
         let left = row.area.left + p(if key { 74 } else { 20 });
@@ -1099,24 +1172,9 @@ unsafe fn paint_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
         bottom: item.rcItem.bottom - item.rcItem.top,
     };
     let pressed = item.itemState & ODS_SELECTED != 0;
-    let mem = CreateCompatibleDC(item.hDC);
-    let mut bits = null_mut();
-    let info = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: area.right,
-            biHeight: -area.bottom,
-            biPlanes: 1,
-            biBitCount: 32,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let bitmap = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if mem.is_null() || bitmap.is_null() {
+    let Some((mem, bitmap, bits)) = buffer(item.hDC, area.right, area.bottom) else {
         return;
-    }
-    SelectObject(mem, bitmap);
+    };
     let pixels =
         std::slice::from_raw_parts_mut(bits.cast::<u32>(), (area.right * area.bottom) as usize);
     let backdrop = if id == DEFAULTS { SIDEBAR } else { PAGE };
@@ -1304,16 +1362,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             return 0;
         }
-        WM_DPICHANGED => {
-            let next = (wp & 0xffff) as i32;
+        WM_DPICHANGED | WM_DISPLAYCHANGE => {
+            let dpi = if msg == WM_DPICHANGED {
+                (wp & 0xffff) as i32
+            } else {
+                GetDpiForWindow(hwnd).max(96) as i32
+            };
+            let next = fitted_dpi(dpi, work_area(hwnd));
             let section = chrome(hwnd).section.get();
             if let Ok(fresh) = Chrome::new(next, section) {
                 let old =
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(fresh)) as isize)
                         as *mut Chrome;
-                if !old.is_null() {
-                    drop(Box::from_raw(old));
-                }
                 let look = chrome(hwnd);
                 let mut child = GetWindow(hwnd, GW_CHILD);
                 while !child.is_null() {
@@ -1325,6 +1385,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         };
                     SendMessageW(child, WM_SETFONT, font as usize, 1);
                     child = GetWindow(child, GW_HWNDNEXT);
+                }
+                // 所有子控件切换到新字体后才能释放旧字体。
+                if !old.is_null() {
+                    drop(Box::from_raw(old));
                 }
             }
             layout_window(hwnd, false);
@@ -1341,6 +1405,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_fit_high_dpi_laptops_and_negative_monitors() {
+        for (width, height, dpi) in [
+            (1366, 728, 144),
+            (1920, 1032, 192),
+            (1024, 560, 96),
+            (2560, 1392, 144),
+        ] {
+            let work = rect(-width, -80, width, height);
+            let scale = fitted_dpi(dpi, work);
+            let layout = form(scale, 4);
+            assert!(layout.size.0 <= width && layout.size.1 <= height);
+            assert!(layout.card.bottom < layout.save.top && layout.save.bottom < height);
+            assert!(scale <= dpi);
+        }
+    }
 
     #[test]
     fn settings_controls_stay_inside_rows_at_common_scales() {

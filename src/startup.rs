@@ -74,17 +74,22 @@ fn replace(previous: Option<&[u16]>, next: Option<&[u16]>) -> Result<(), String>
 pub fn save(
     previous: Option<&[u16]>,
     enabled: bool,
+    confirm_move: impl FnOnce() -> bool,
     save_settings: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    if previous.is_some() == enabled {
-        return save_settings();
-    }
     let next = if enabled {
         let path = std::env::current_exe().map_err(|e| format!("无法定位 OPaste：{e}"))?;
         Some(command(&path)?)
     } else {
         None
     };
+    if previous == next.as_deref() {
+        return save_settings();
+    }
+    // 便携版可能只是临时试用。切换自启路径必须单独确认，拒绝不影响其他设置。
+    if previous.is_some() && enabled && !confirm_move() {
+        return save_settings();
+    }
     replace(previous, next.as_deref())?;
     if let Err(error) = save_settings() {
         // 配置文件保存失败时，恢复打开设置时的原始路径（可能是其他版本）。
@@ -113,11 +118,29 @@ mod tests {
 
     #[test]
     fn unchanged_startup_does_not_touch_the_registry() {
-        save(None, false, || Ok(())).unwrap();
+        save(None, false, || panic!("不应询问路径变更"), || Ok(())).unwrap();
+        let current = command(&std::env::current_exe().unwrap()).unwrap();
+        save(
+            Some(&current),
+            true,
+            || panic!("相同路径无需迁移"),
+            || Ok(()),
+        )
+        .unwrap();
         let existing = command(Path::new(r"C:\OPaste\opaste.exe")).unwrap();
+        let mut asked = false;
         assert_eq!(
-            save(Some(&existing), true, || Err("保存失败".into())),
+            save(
+                Some(&existing),
+                true,
+                || {
+                    asked = true;
+                    false
+                },
+                || Err("保存失败".into())
+            ),
             Err("保存失败".into())
         );
+        assert!(asked);
     }
 }

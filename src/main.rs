@@ -16,12 +16,14 @@ mod tray;
 use history::History;
 use opaste::{Bitmap, Clip, Filter};
 use panel::Action;
+use pin::selection;
 use recognition::Recognition;
 use recorder::{Watch, Writer};
 use std::fs;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -32,6 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 const RETRY: usize = 1;
 const OCR: usize = 2;
 const FINISH_PROBE: usize = 3;
+const THUMBNAILS: usize = 4;
 const CONSENT: &str = "是否开启剪贴板历史？\n\n将从现在开始把文本、富文本、图片、文件路径及来源程序名和小图标保存在本机用户目录，数据库未加密。可随时从托盘暂停或清空。\n\n选择“否”仍可截图和贴图。";
 
 fn main() -> std::process::ExitCode {
@@ -151,9 +154,16 @@ fn sequence() -> u32 {
 
 struct PendingOcr {
     job: Recognition,
-    pin: Option<pin::Target>,
-    clipboard_sequence: u32,
-    session: u64,
+    target: OcrTarget,
+}
+
+enum OcrTarget {
+    Clipboard {
+        clipboard_sequence: u32,
+        session: u64,
+    },
+    Pin(pin::Target),
+    Preview(panel::PreviewTarget),
 }
 
 struct App {
@@ -164,8 +174,10 @@ struct App {
     writer: Writer,
     watch: Watch,
     config: settings::Settings,
+    arrow_size: i32,
     dir: PathBuf,
     recognition: Option<PendingOcr>,
+    thumbnails: Option<Receiver<(i64, Bitmap)>>,
 }
 
 impl App {
@@ -174,6 +186,7 @@ impl App {
         let tray = tray::Tray::create(config.keys)?;
         let history = History::open(dir, config.limits)?;
         let writer = Writer::start(History::open(dir, config.limits)?, tray.hwnd)?;
+        panel::load_panel_size(dir);
         Ok(Self {
             panel: None,
             preferences: None,
@@ -181,9 +194,11 @@ impl App {
             history,
             writer,
             config,
+            arrow_size: settings::load_arrow_size(dir),
             dir: dir.to_owned(),
             watch: Watch::new(false, 0),
             recognition: None,
+            thumbnails: None,
         })
     }
 
@@ -192,6 +207,43 @@ impl App {
             return Err("无法创建计时器".into());
         }
         Ok(())
+    }
+
+    // 仅在有任务时创建计时器。两类任务各自最多一份，快速切换页面不会堆积原图。
+    fn start_panel_tasks(&mut self) {
+        let Some(panel) = &mut self.panel else { return };
+        let thumbnails = self
+            .thumbnails
+            .is_none()
+            .then(|| panel.pending_thumbnails());
+        let request = if self.recognition.is_none() {
+            panel.preview_request()
+        } else {
+            None
+        };
+        if let Some(ids) = thumbnails.filter(|ids| !ids.is_empty()) {
+            if let Ok(results) = History::rebuild_previews(&self.dir, ids) {
+                if self.timer(THUMBNAILS, 60).is_ok() {
+                    self.thumbnails = Some(results);
+                }
+            }
+        }
+        let Some((target, image)) = request else {
+            return;
+        };
+        let result = Recognition::start_layout(image.into()).and_then(|job| {
+            self.timer(OCR, 100)?;
+            Ok(job)
+        });
+        match result {
+            Ok(job) => {
+                self.recognition = Some(PendingOcr {
+                    job,
+                    target: OcrTarget::Preview(target),
+                })
+            }
+            Err(error) => target.complete(Err(error)),
+        }
     }
 
     fn pump(&mut self, isolated: bool) -> Result<(), String> {
@@ -204,6 +256,7 @@ impl App {
                         self.tray.notify(&error);
                     }
                 }
+                self.start_panel_tasks();
             }
             match unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } {
                 -1 => return Err(std::io::Error::last_os_error().to_string()),
@@ -265,6 +318,21 @@ impl App {
                 Ok(())
             }
             WM_TIMER if msg.wParam == OCR => self.poll_ocr(),
+            WM_TIMER if msg.wParam == THUMBNAILS => {
+                if let (Some(panel), Some(results)) = (&mut self.panel, &self.thumbnails) {
+                    match results.try_recv() {
+                        Ok((id, image)) => {
+                            panel.update_thumbnail(id, image);
+                            return Ok(());
+                        }
+                        Err(TryRecvError::Empty) => return Ok(()),
+                        Err(TryRecvError::Disconnected) => {}
+                    }
+                }
+                self.thumbnails = None;
+                unsafe { KillTimer(self.tray.hwnd, THUMBNAILS) };
+                Ok(())
+            }
             WM_HOTKEY | tray::EVENT => {
                 let target = unsafe { GetForegroundWindow() };
                 let mut command = msg.wParam;
@@ -286,13 +354,27 @@ impl App {
         }
     }
 
+    fn capture(&mut self) -> Result<Option<capture::Output>, String> {
+        let previous = self.arrow_size;
+        let result = capture::run(capture::Options {
+            windows_only: self.config.windows_only,
+            show_lens: self.config.show_lens,
+            arrow_size: &mut self.arrow_size,
+        });
+        // 滚轮连续调节只写一次，偏好保存失败也不能丢弃截图。
+        if self.arrow_size != previous {
+            if let Err(error) = settings::save_arrow_size(&self.dir, self.arrow_size) {
+                self.tray
+                    .notify(&format!("箭头粗细仅在本次运行有效：{error}"));
+            }
+        }
+        result
+    }
+
     fn command(&mut self, command: usize, target: HWND) -> Result<(), String> {
         match command {
             tray::HISTORY => self.panel(target)?,
-            tray::CAPTURE => match capture::run(capture::Options {
-                windows_only: self.config.windows_only,
-                show_lens: self.config.show_lens,
-            })? {
+            tray::CAPTURE => match self.capture()? {
                 Some(capture::Output::Copy(bitmap)) => {
                     self.copy_new(Clip::Image(bitmap), self.watch.session())?
                 }
@@ -315,7 +397,9 @@ impl App {
                 pin::show(clip, self.config.pin_ocr)?;
             }
             tray::CANCEL_OCR => {
-                if let Some(target) = self.recognition.take().and_then(|pending| pending.pin) {
+                if let Some(OcrTarget::Pin(target)) =
+                    self.recognition.take().map(|pending| pending.target)
+                {
                     target.cancel();
                 }
                 unsafe { KillTimer(self.tray.hwnd, OCR) };
@@ -370,6 +454,7 @@ impl App {
             startup::save(
                 window.startup_command.as_deref(),
                 window.startup_enabled(),
+                || tray::confirm("开机自启目前指向另一个位置的 OPaste。\n\n是否改用当前版本？选择“否”会保留原路径，其他设置照常保存。"),
                 || next.save(&self.dir, &self.config),
             )
         })?;
@@ -391,6 +476,9 @@ impl App {
         let path = self.dir.join("recording.txt");
         self.tray.listen(enabled)?;
         self.watch.reset(enabled, sequence());
+        if let Some(panel) = &mut self.panel {
+            panel.set_recording(enabled);
+        }
         if let Some(window) = &self.preferences {
             window.set_recording(enabled);
         }
@@ -416,7 +504,10 @@ impl App {
 
     fn read_current(&self) -> Result<(), String> {
         match clipboard::read_with_source(self.tray.hwnd, &self.config.excluded) {
-            Ok(Some((clip, path))) => self.writer.save_from(clip, path),
+            Ok(Some((clip, path))) => {
+                self.writer
+                    .save_from(clip, path, self.history.collection_id()?)
+            }
             Ok(None) => Ok(()),
             Err(e) if e == "剪贴板正忙" => self.timer(RETRY, 45),
             Err(e) => Err(e),
@@ -426,7 +517,8 @@ impl App {
     fn copy_new(&self, clip: Clip, session: u64) -> Result<(), String> {
         clipboard::write(self.tray.hwnd, &clip)?;
         if self.watch.can_record(session) {
-            self.writer.save_from(clip, "opaste.exe".into())?;
+            self.writer
+                .save_from(clip, "opaste.exe".into(), self.history.collection_id()?)?;
         }
         Ok(())
     }
@@ -443,8 +535,11 @@ impl App {
                 .try_reserve_exact(image.pixels.len())
                 .map_err(|_| "内存不足，长截图未写入历史")?;
             pixels.extend_from_slice(&image.pixels);
-            self.writer
-                .save_from(Clip::Image(Bitmap { pixels, ..image }), "opaste.exe".into())
+            self.writer.save_from(
+                Clip::Image(Bitmap { pixels, ..image }),
+                "opaste.exe".into(),
+                self.history.collection_id()?,
+            )
         });
         // 完成预览不启动整张长图的自动 OCR。
         let preview = pin::show(Clip::Image(image), false);
@@ -460,6 +555,7 @@ impl App {
             window.activate(target);
         } else {
             let mut window = panel::Window::hidden(&self.history, target)?;
+            window.set_recording(self.watch.enabled);
             window.activate(target);
             self.panel = Some(window);
         }
@@ -484,6 +580,11 @@ impl App {
             Action::Dispatch => return Ok(false),
             Action::Handled => {}
             Action::Close => self.panel = None,
+            Action::CopySelection => {
+                if let Some(text) = window.selected_text() {
+                    self.copy_selected_text(text)?;
+                }
+            }
             Action::Settings => self.command(tray::SETTINGS, target)?,
             Action::Pin(id) | Action::Favorite(id) => {
                 self.history.toggle(id, matches!(action, Action::Pin(_)))?;
@@ -502,7 +603,10 @@ impl App {
                 self.output(action, target)?;
             }
         }
-        if matches!(msg.message, WM_RBUTTONDOWN | WM_LBUTTONDOWN | WM_KEYDOWN) {
+        if matches!(
+            msg.message,
+            WM_RBUTTONDOWN | WM_RBUTTONUP | WM_LBUTTONDOWN | WM_KEYDOWN
+        ) {
             self.record_change()?;
         }
         Ok(true)
@@ -544,7 +648,7 @@ impl App {
 
     fn pin_request(&mut self, request: pin::Request) -> Result<(), String> {
         match request {
-            pin::Request::Text(text) => self.copy_pin_text(text),
+            pin::Request::Text(text) => self.copy_selected_text(text),
             pin::Request::Image(target) => {
                 let image = target.image()?;
                 clipboard::write_image(self.tray.hwnd, &image)
@@ -572,16 +676,14 @@ impl App {
                 }
                 self.recognition = Some(PendingOcr {
                     job,
-                    pin: Some(target),
-                    clipboard_sequence: 0,
-                    session: self.watch.session(),
+                    target: OcrTarget::Pin(target),
                 });
                 Ok(())
             }
         }
     }
 
-    fn copy_pin_text(&self, text: String) -> Result<(), String> {
+    fn copy_selected_text(&self, text: String) -> Result<(), String> {
         if text.is_empty() {
             return Err("未识别到可复制的文字".into());
         }
@@ -593,9 +695,11 @@ impl App {
         if self
             .recognition
             .as_ref()
-            .is_some_and(|pending| pending.pin.is_some())
+            .is_some_and(|pending| !matches!(pending.target, OcrTarget::Clipboard { .. }))
         {
-            if let Some(target) = self.recognition.take().and_then(|pending| pending.pin) {
+            if let Some(OcrTarget::Pin(target)) =
+                self.recognition.take().map(|pending| pending.target)
+            {
                 target.retry();
             }
             unsafe { KillTimer(self.tray.hwnd, OCR) };
@@ -607,9 +711,10 @@ impl App {
         self.timer(OCR, 100)?;
         self.recognition = Some(PendingOcr {
             job,
-            pin: None,
-            clipboard_sequence: sequence(),
-            session: self.watch.session(),
+            target: OcrTarget::Clipboard {
+                clipboard_sequence: sequence(),
+                session: self.watch.session(),
+            },
         });
         Ok(())
     }
@@ -618,7 +723,18 @@ impl App {
         let Some(pending) = &mut self.recognition else {
             return Ok(());
         };
-        if let Some(target) = &pending.pin {
+        if let OcrTarget::Preview(target) = &pending.target {
+            if !target.closed() {
+                let Some(result) = pending.job.poll_layout() else {
+                    return Ok(());
+                };
+                target.complete(result);
+            }
+            unsafe { KillTimer(self.tray.hwnd, OCR) };
+            self.recognition = None;
+            return Ok(());
+        }
+        if let OcrTarget::Pin(target) = &pending.target {
             let result = if target.closed() {
                 Ok(None)
             } else {
@@ -635,7 +751,7 @@ impl App {
                 {
                     return Ok(());
                 }
-                self.copy_pin_text(text)?;
+                self.copy_selected_text(text)?;
                 self.tray.notify("贴图文字已复制");
             }
             return Ok(());
@@ -643,8 +759,13 @@ impl App {
         let Some(result) = pending.job.poll() else {
             return Ok(());
         };
-        let original = pending.clipboard_sequence;
-        let session = pending.session;
+        let OcrTarget::Clipboard {
+            clipboard_sequence: original,
+            session,
+        } = pending.target
+        else {
+            unreachable!()
+        };
         unsafe { KillTimer(self.tray.hwnd, OCR) };
         self.recognition = None;
         let text = result?;

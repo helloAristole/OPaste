@@ -54,9 +54,10 @@ impl Drop for Overlay {
     }
 }
 
-pub struct Options {
+pub struct Options<'a> {
     pub windows_only: bool,
     pub show_lens: bool,
+    pub arrow_size: &'a mut i32,
 }
 
 struct Session {
@@ -96,7 +97,7 @@ unsafe extern "system" fn collect_monitor(
     1
 }
 
-pub fn run(options: Options) -> Result<Option<Output>, String> {
+pub fn run(options: Options<'_>) -> Result<Option<Output>, String> {
     // 派发其他窗口消息时可能再次收到截图热键。
     thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
     if ACTIVE.replace(true) {
@@ -113,7 +114,7 @@ pub fn run(options: Options) -> Result<Option<Output>, String> {
     }
 }
 
-unsafe fn open(options: Options) -> Result<Option<Output>, String> {
+unsafe fn open(options: Options<'_>) -> Result<Option<Output>, String> {
     let mut cursor = POINT::default();
     if GetCursorPos(&mut cursor) == 0 {
         return Err("无法定位鼠标".into());
@@ -196,6 +197,7 @@ unsafe fn open(options: Options) -> Result<Option<Output>, String> {
         }
     };
     let mut editor = Editor::new(width, height);
+    editor.arrow_size = *options.arrow_size;
     let mut monitors = Vec::<RECT>::new();
     EnumDisplayMonitors(
         null_mut(),
@@ -243,6 +245,8 @@ unsafe fn open(options: Options) -> Result<Option<Output>, String> {
     SetForegroundWindow(hwnd);
     UpdateWindow(hwnd);
     let result = pump(hwnd, &session);
+    // 在复制、贴图、保存和取消各自退出前，一次性取回最后确认的粗细。
+    *options.arrow_size = session.editor.borrow().arrow_size;
     if !session.destroyed.get() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if result.is_ok() && session.editor.borrow().result == Some(Action::Stick) {
@@ -578,6 +582,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let refresh = {
                 let mut state = editor.borrow_mut();
                 let before_style = state.styled_outline();
+                let before_opacity = state
+                    .draft
+                    .as_ref()
+                    .map_or(state.opacity, |mark| mark.opacity);
                 let levels = state.wheel((wp >> 16) as i16, wp & MK_CONTROL != 0);
                 if levels != 0 {
                     let before = state.visible_area();
@@ -603,7 +611,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     let before = before_style;
                     let after = state.styled_outline();
                     let toolbar = session.toolbar.hover_bounds(&state);
-                    (before != after).then_some((before, after, toolbar))
+                    // 透明度变化不会改变标注边界，也要立即重画。
+                    let opacity = state
+                        .draft
+                        .as_ref()
+                        .map_or(state.opacity, |mark| mark.opacity);
+                    (before != after || before_opacity != opacity)
+                        .then_some((before, after, toolbar))
                 }
             };
             if let Some((before, after, toolbar)) = refresh {

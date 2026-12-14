@@ -24,6 +24,23 @@ fn with_temp_dir(test: impl FnOnce(&Path)) {
 }
 
 #[test]
+fn arrow_size_survives_restart_and_rejects_invalid_values() {
+    with_temp_dir(|dir| {
+        assert_eq!(settings::load_arrow_size(dir), 3);
+        for size in [1, 50, 12] {
+            settings::save_arrow_size(dir, size).unwrap();
+            assert_eq!(settings::load_arrow_size(dir), size);
+        }
+        assert!(settings::save_arrow_size(dir, 51).is_err());
+        assert_eq!(settings::load_arrow_size(dir), 12);
+        for invalid in ["0", "-1", "51", "损坏"] {
+            fs::write(dir.join("arrow-size.txt"), invalid).unwrap();
+            assert_eq!(settings::load_arrow_size(dir), 3);
+        }
+    });
+}
+
+#[test]
 fn first_load_creates_readable_defaults() {
     with_temp_dir(|dir| {
         let first = settings::load(dir).unwrap();

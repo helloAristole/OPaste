@@ -6,7 +6,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     SetPixelV, AC_SRC_OVER, BLENDFUNCTION, HDC,
 };
 
-pub(super) struct Selection {
+pub(crate) struct Selection {
     words: Vec<OcrWord>,
     original: (i32, i32),
     // 第一个下标固定为按下位置，反向拖动时也不交换。

@@ -149,6 +149,10 @@ pub(crate) enum Action {
     Pick,
     Cancel,
     ToggleBar,
+    /// 马赛克色块边长，单位是屏幕像素。
+    MosaicBlock(i32),
+    /// `true` 为涂抹，`false` 为框选。
+    MosaicBrush(bool),
 }
 
 pub(crate) fn shortcut(key: u16, ctrl: bool) -> Option<Action> {
@@ -266,6 +270,18 @@ impl Mark {
             Tool::Pen | Tool::Arrow => {
                 near_segment(self.start.x, self.start.y, self.end.x, self.end.y)
             }
+            Tool::Mosaic if !self.path.is_empty() => {
+                self.path
+                    .windows(2)
+                    .any(|pair| near_segment(pair[0].x, pair[0].y, pair[1].x, pair[1].y))
+                    || self.path.len() == 1
+                        && near_segment(
+                            self.path[0].x,
+                            self.path[0].y,
+                            self.path[0].x,
+                            self.path[0].y,
+                        )
+            }
             Tool::Mosaic => a.contains(p),
             Tool::Rectangle => {
                 let x = (a.left - p.x).max(p.x - (a.right - 1));
@@ -306,6 +322,8 @@ enum Edit {
     Insert(usize, Mark),
     Remove(usize),
     Change(usize, Point, Style),
+    /// 一次撤销同时回退连续的样式调整和标注本身。
+    Group(Vec<Edit>),
 }
 
 impl Edit {
@@ -324,6 +342,14 @@ impl Edit {
                 }
                 mark.set_style(style);
                 previous
+            }
+            Self::Group(edits) => {
+                let mut inverse = Vec::with_capacity(edits.len());
+                for edit in edits {
+                    inverse.push(edit.apply(marks));
+                }
+                inverse.reverse();
+                Self::Group(inverse)
             }
         }
     }
@@ -366,6 +392,9 @@ pub(crate) struct Editor {
     pub color: u32,
     pub weight: i32,
     pub opacity: i32,
+    pub(crate) mosaic_block: i32,
+    pub(crate) mosaic_brush: bool,
+    pub(super) arrow_size: i32,
     text_size: i32,
     number_size: i32,
     wheel: Wheel,
@@ -395,6 +424,9 @@ impl Editor {
             color: 0x004643ff,
             weight: 3,
             opacity: 100,
+            mosaic_block: 12,
+            mosaic_brush: false,
+            arrow_size: 3,
             text_size: Tool::Text.preset(3),
             number_size: Tool::Number.preset(3),
             wheel: Wheel::default(),
@@ -448,6 +480,8 @@ impl Editor {
 
     fn size_for(&self, tool: Tool) -> i32 {
         match tool {
+            Tool::Arrow => self.arrow_size,
+            Tool::Mosaic => self.mosaic_block,
             Tool::Text => self.text_size,
             Tool::Number => self.number_size,
             _ => self.weight,
@@ -466,6 +500,8 @@ impl Editor {
         self.color = style.color;
         self.opacity = style.opacity;
         match self.tool {
+            Tool::Arrow => self.arrow_size = style.weight,
+            Tool::Mosaic => self.mosaic_block = style.weight,
             Tool::Text => self.text_size = style.weight,
             Tool::Number => self.number_size = style.weight,
             _ => self.weight = style.weight,
@@ -479,25 +515,37 @@ impl Editor {
             return;
         }
         self.remember_style(style);
-        if let Some(index) = self.active {
-            if self.marks[index].style() != style {
-                self.commit(Edit::Change(index, Point::new(0, 0), style));
+        let Some(index) = self.active else {
+            return;
+        };
+        if self.marks[index].style() == style {
+            return;
+        }
+        // 连续滚轮只保留调整前的样式。撤销一次回到调整前，再撤销才删除标注。
+        if let Some(Edit::Change(previous, delta, _)) = self.undo.last() {
+            if *previous == index && *delta == Point::new(0, 0) {
+                self.marks[index].set_style(style);
+                self.redo.clear();
+                return;
             }
         }
+        self.commit(Edit::Change(index, Point::new(0, 0), style));
     }
 
     /// 当前草稿或选中标注的绘制范围，含线宽和箭头两侧。滚轮改粗细后用它重画。
     pub fn styled_outline(&self) -> Option<Area> {
+        let styled = |mark: &Mark| mark.tool.has_style() || mark.tool == Tool::Mosaic;
         let mark = self
             .draft
             .as_ref()
-            .filter(|mark| mark.tool.has_style())
+            .filter(|mark| styled(mark))
             .or_else(|| {
                 self.active
                     .and_then(|index| self.marks.get(index))
-                    .filter(|mark| mark.tool.has_style())
+                    .filter(|mark| styled(mark))
             })?;
         let pad = match mark.tool {
+            Tool::Mosaic => mark.weight + 4,
             Tool::Arrow => 12 + mark.weight * 4,
             Tool::Number => mark.number_radius() + 4,
             Tool::Text => mark.weight + 8,
@@ -516,6 +564,28 @@ impl Editor {
     pub fn wheel(&mut self, delta: i16, ctrl: bool) -> i32 {
         if self.selection().is_none() {
             return wheel_steps(&mut self.wheel.level, delta);
+        }
+        if self.tool == Tool::Mosaic && !ctrl {
+            let steps = wheel_steps(&mut self.wheel.size, delta);
+            let size = (self.mosaic_block + steps * 4).clamp(8, 48);
+            self.mosaic_block = size;
+            if let Some(draft) = &mut self.draft {
+                if draft.tool == Tool::Mosaic {
+                    draft.weight = size;
+                }
+            } else if let Some(index) = self.active {
+                if self
+                    .marks
+                    .get(index)
+                    .is_some_and(|mark| mark.tool == Tool::Mosaic)
+                    && self.marks[index].weight != size
+                {
+                    let mut style = self.marks[index].style();
+                    style.weight = size;
+                    self.change_style(style);
+                }
+            }
+            return 0;
         }
         if !self.tool.has_style() {
             return 0;
@@ -550,9 +620,25 @@ impl Editor {
             }
             Action::Undo => {
                 self.active = None;
-                if let Some(edit) = self.undo.pop() {
-                    self.redo.push(edit.apply(&mut self.marks));
+                let Some(edit) = self.undo.pop() else {
+                    return;
+                };
+                let mut reversed = vec![edit.apply(&mut self.marks)];
+                // 滚轮调整紧挨着创建记录时，一次撤销直接删除整个标注。
+                if let Edit::Change(index, delta, _) = &reversed[0] {
+                    if *delta == Point::new(0, 0)
+                        && matches!(self.undo.last(), Some(Edit::Remove(at)) if *at == *index)
+                    {
+                        let creation = self.undo.pop().unwrap();
+                        reversed.push(creation.apply(&mut self.marks));
+                    }
                 }
+                reversed.reverse();
+                self.redo.push(if reversed.len() == 1 {
+                    reversed.pop().unwrap()
+                } else {
+                    Edit::Group(reversed)
+                });
             }
             Action::Redo => {
                 self.active = None;
@@ -569,6 +655,22 @@ impl Editor {
                 }
                 self.change_style(style);
             }
+            Action::MosaicBlock(size @ 8..=48) => {
+                self.mosaic_block = size;
+                if let Some(index) = self.active {
+                    if self
+                        .marks
+                        .get(index)
+                        .is_some_and(|mark| mark.tool == Tool::Mosaic)
+                        && self.marks[index].weight != size
+                    {
+                        let mut style = self.marks[index].style();
+                        style.weight = size;
+                        self.change_style(style);
+                    }
+                }
+            }
+            Action::MosaicBrush(brush) => self.mosaic_brush = brush,
             Action::Tool(tool) if self.selected.is_some() => {
                 self.active = None;
                 self.wheel = Wheel::default();
@@ -654,7 +756,7 @@ impl Editor {
             return;
         }
         let mut mark = self.new_mark(self.tool, start, String::new());
-        if self.tool == Tool::Pen {
+        if self.tool == Tool::Pen || (self.tool == Tool::Mosaic && self.mosaic_brush) {
             mark.path.push(POINT {
                 x: start.x,
                 y: start.y,
@@ -732,6 +834,9 @@ impl Editor {
                 mark.path.push(POINT { x: end.x, y: end.y });
             }
         }
+        if mark.tool == Tool::Mosaic && !mark.path.is_empty() && end != mark.end {
+            mark.path.push(POINT { x: end.x, y: end.y });
+        }
         if mark.tool == Tool::Number {
             mark.start = end;
         }
@@ -767,7 +872,8 @@ impl Editor {
             self.marks.insert(moving.index, mark);
             return;
         }
-        if mark.start == mark.end
+        if mark.path.is_empty()
+            && mark.start == mark.end
             && matches!(
                 mark.tool,
                 Tool::Rectangle | Tool::Ellipse | Tool::Arrow | Tool::Mosaic
@@ -775,7 +881,13 @@ impl Editor {
         {
             return;
         }
-        self.commit(Edit::Insert(self.marks.len(), mark));
+        let index = self.marks.len();
+        let adjustable = matches!(mark.tool, Tool::Arrow | Tool::Mosaic);
+        self.commit(Edit::Insert(index, mark));
+        // 松开鼠标后继续调节刚画好的箭头，下一次落笔时再解除选中。
+        if adjustable {
+            self.active = Some(index);
+        }
     }
 
     pub fn cancel_drag(&mut self) {
@@ -989,6 +1101,25 @@ mod tests {
     }
 
     #[test]
+    fn restored_arrow_size_is_independent_of_pen_and_rectangle() {
+        let mut editor = selected();
+        editor.arrow_size = 8;
+        editor.apply(Action::Tool(Tool::Arrow));
+        editor.begin(Point::new(22, 12));
+        editor.end(Point::new(54, 38));
+        assert_eq!(editor.marks[0].weight, 8);
+        editor.wheel(240, false);
+        for tool in [Tool::Pen, Tool::Rectangle] {
+            editor.apply(Action::Tool(tool));
+            editor.apply(Action::Weight(2));
+        }
+        editor.apply(Action::Tool(Tool::Arrow));
+        assert_eq!(editor.size(), 10);
+        editor.apply(Action::Weight(7));
+        assert_eq!(editor.arrow_size, 7);
+    }
+
+    #[test]
     fn text_and_numbers_keep_style_and_reject_duplicate_clicks() {
         let mut editor = selected();
         let p = Point::new(25, 20);
@@ -1046,7 +1177,7 @@ mod tests {
         editor.apply(Action::Undo);
         assert_eq!(editor.marks[0].color, 0xabcdef);
         assert_eq!(editor.marks[0].weight, 1);
-        for _ in 0..3 {
+        for _ in 0..2 {
             editor.apply(Action::Undo);
         }
         assert_eq!(editor.marks[0].start, p);

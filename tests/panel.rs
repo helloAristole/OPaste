@@ -3,6 +3,8 @@
 mod history;
 #[path = "../src/panel.rs"]
 mod panel;
+#[path = "../src/pin/selection.rs"]
+mod selection;
 
 use history::History;
 use opaste::{Bitmap, Clip, Filter, Limits};
@@ -119,6 +121,21 @@ fn pinning_suppresses_auto_dismiss_but_not_close() {
 }
 
 #[test]
+fn note_survives_panel_deactivation_and_capture_refresh() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    database(|db| {
+        db.save(&Clip::Text("原记录".into())).unwrap();
+        let id = db.list("", Filter::All, 0).unwrap()[0].id;
+        let mut window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+        window.simulate_note_during_capture(db, id);
+        let rows = db.list("", Filter::All, 0).unwrap();
+        assert!(rows[0].note.is_empty());
+        assert_eq!(rows[1].id, id);
+        assert_eq!(rows[1].note, "草稿");
+    });
+}
+
+#[test]
 fn hidden_window_releases_resources_and_guards_against_reentry() {
     let _guard = PANEL_WINDOW.lock().unwrap();
     database(|db| {
@@ -179,6 +196,35 @@ fn remembered_size_scales_and_stays_inside_the_work_area() {
         ),
         (440, 760)
     );
+}
+
+#[test]
+fn panel_size_survives_restart_and_invalid_preferences_fall_back() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("opaste-panel-size-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("panel-size.txt");
+    std::fs::write(&path, "2147483647 800 0").unwrap();
+    panel::load_panel_size(&dir);
+    let work = RECT {
+        right: 4000,
+        bottom: 4000,
+        ..Default::default()
+    };
+    let default = panel::placement(work, POINT::default(), 96);
+    assert_eq!((default.right, default.bottom), (440, 760));
+    database(|db| {
+        let window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "2147483647 800 0");
+        window.resize_to(700, 900);
+    });
+    panel::clear_panel_size();
+    panel::load_panel_size(&dir);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let dpi = saved.split_whitespace().last().unwrap().parse().unwrap();
+    let restored = panel::placement(work, POINT::default(), dpi);
+    assert_eq!((restored.right, restored.bottom), (700, 900));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

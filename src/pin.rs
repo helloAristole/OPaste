@@ -1,10 +1,12 @@
 //! 每个贴图独占窗口状态，复用调用线程的消息循环。
 #[path = "pin/actions.rs"]
 mod actions;
+#[path = "pin/glow.rs"]
+mod glow;
 #[path = "pin/note.rs"]
 mod note;
 #[path = "pin/selection.rs"]
-mod selection;
+pub(crate) mod selection;
 
 use actions::Intent;
 pub(crate) use actions::{next_request, Request, Target};
@@ -38,6 +40,7 @@ mod tests;
 
 struct Pin {
     hwnd: Cell<HWND>,
+    glow: glow::Glow,
     content: Content,
     zoom: Cell<f64>,
     opacity: Cell<i32>,
@@ -74,8 +77,12 @@ pub fn show_at(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<(), 
             }
             return Err("贴图首帧绘制失败".into());
         }
-        if auto_ocr && matches!(pin.content, Content::Picture(_)) {
-            SetTimer(hwnd, DETECT, 70, None);
+        if matches!(pin.content, Content::Picture(_)) {
+            pin.glow.attach(hwnd);
+            pin.glow.sync(hwnd, pin.opacity.get());
+            if auto_ocr {
+                SetTimer(hwnd, DETECT, 70, None);
+            }
         }
     }
     Ok(())
@@ -112,6 +119,7 @@ fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc
     };
     let pin = Rc::new(Pin {
         hwnd: Cell::new(null_mut()),
+        glow: glow::Glow::default(),
         content,
         zoom: Cell::new(1.0),
         opacity: Cell::new(100),
@@ -562,6 +570,7 @@ unsafe fn opacity(hwnd: HWND, pin: &Pin, percent: i32) {
         SetLayeredWindowAttributes(hwnd, 0, (percent * 255 / 100) as u8, LWA_ALPHA);
     }
     pin.opacity.set(percent);
+    pin.glow.sync(hwnd, percent);
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -757,6 +766,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let pin = Rc::from_raw(raw);
     match msg {
         WM_PAINT => paint(hwnd, &pin),
+        WM_WINDOWPOSCHANGED => {
+            let result = DefWindowProcW(hwnd, msg, wp, lp);
+            if !pin.closed.get() {
+                pin.glow.sync(hwnd, pin.opacity.get());
+            }
+            return result;
+        }
         WM_ERASEBKGND => return 1,
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             SetTextColor(wp as HDC, GetSysColor(COLOR_WINDOWTEXT));

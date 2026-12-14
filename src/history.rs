@@ -2,10 +2,9 @@ use opaste::{Bitmap, Clip, Filter, Limits, Summary};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, ErrorCode, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
-use std::collections::HashSet;
 use std::io::{Cursor, Write};
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 // 单条安全上限独立于用户配置的历史总容量，避免损坏的数据触发超大分配。
@@ -15,17 +14,19 @@ const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const PAGE_SIZE: i64 = 30;
 const UNKNOWN_SOURCE: &str = "未知来源";
 const ICON_SIZE: u32 = 24;
-// 卡片里要能看清截图，预览按这个上限等比缩小。旧的 80×32 仍能读出来。
-const THUMB_WIDTH: u32 = 200;
-const THUMB_HEIGHT: u32 = 130;
-const OLD_THUMB_WIDTH: u32 = 80;
-const OLD_THUMB_HEIGHT: u32 = 32;
+// 每页最多 30 张，未压缩预览合计不超过 6.6 MiB。
+const THUMB_WIDTH: u32 = 320;
+const THUMB_HEIGHT: u32 = 180;
+
+pub struct Group {
+    pub id: i64,
+    pub name: String,
+    pub icon: u8,
+}
 
 pub struct History {
     db: Connection,
     pub(crate) limits: Limits,
-    // 这一轮已经试过补预览的记录。原图不大、补完尺寸不变时，避免每次刷新都再解码。
-    refreshed: RefCell<HashSet<i64>>,
 }
 
 fn error(e: impl std::fmt::Display) -> String {
@@ -96,11 +97,7 @@ impl History {
         ).map_err(error)?;
         prune(&tx, limits).map_err(error)?;
         tx.commit().map_err(error)?;
-        Ok(Self {
-            db,
-            limits,
-            refreshed: RefCell::new(HashSet::new()),
-        })
+        Ok(Self { db, limits })
     }
 
     pub fn save(&mut self, clip: &Clip) -> Result<(), String> {
@@ -112,6 +109,16 @@ impl History {
         clip: &Clip,
         source: &str,
         icon: Option<&Bitmap>,
+    ) -> Result<(), String> {
+        self.save_in_group(clip, source, icon, self.collection_id()?)
+    }
+
+    pub(crate) fn save_in_group(
+        &mut self,
+        clip: &Clip,
+        source: &str,
+        icon: Option<&Bitmap>,
+        group: Option<i64>,
     ) -> Result<(), String> {
         // 只保留进程文件名；无来源时不能在不同程序之间共享图标。
         let mut source = source.rsplit(['\\', '/', ':']).next().unwrap_or("").trim();
@@ -224,6 +231,15 @@ impl History {
             )
             .map_err(error)?;
         }
+        // 已手动归组的内容不自动搬家；排队时若目标被删除，仍保留这条记录。
+        if let Some(group) = group {
+            tx.execute(
+                "UPDATE entries SET group_id=(SELECT id FROM clip_groups WHERE id=?)
+                 WHERE seq=? AND group_id IS NULL",
+                params![group, seq],
+            )
+            .map_err(error)?;
+        }
         if let Some(icon) = icon {
             tx.execute(
                 "INSERT INTO source_icons(source, pixels) VALUES (?, ?)
@@ -236,9 +252,10 @@ impl History {
         if let Some(preview) = preview {
             // 重复复制旧图片时也能补齐预览，不在迁移阶段读取原图。
             tx.execute(
-                "INSERT INTO thumbnails(id, width, height, pixels)
-                 SELECT id, ?, ?, ? FROM entries WHERE seq=?
-                 ON CONFLICT(id) DO NOTHING",
+                "INSERT INTO thumbnails(id, width, height, pixels, version)
+                 SELECT id, ?, ?, ?, 1 FROM entries WHERE seq=?
+                 ON CONFLICT(id) DO UPDATE SET width=excluded.width, height=excluded.height,
+                     pixels=excluded.pixels, version=1 WHERE thumbnails.version=0",
                 params![preview.width, preview.height, preview.pixels, seq],
             )
             .map_err(error)?;
@@ -264,11 +281,29 @@ impl History {
     }
 
     pub fn list(&self, query: &str, filter: Filter, page: usize) -> Result<Vec<Summary>, String> {
+        let (mut rows, outdated) = self.cached_page(query, filter, page)?;
+        for row in &mut rows {
+            if outdated.contains(&row.id) {
+                if let Ok(Some(preview)) = self.preview_from_original(row.id) {
+                    row.thumbnail = Some(preview);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    // 界面在只读快照内调用，先展示已有缓存，不在这里解码原图或升级写锁。
+    pub fn cached_page(
+        &self,
+        query: &str,
+        filter: Filter,
+        page: usize,
+    ) -> Result<(Vec<Summary>, Vec<i64>), String> {
         let Some(offset) = i64::try_from(page)
             .ok()
             .and_then(|p| p.checked_mul(PAGE_SIZE))
         else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let (selection, mut args) = matching_entries(query, filter);
         args.extend([Value::Integer(PAGE_SIZE), Value::Integer(offset)]);
@@ -284,17 +319,19 @@ impl History {
                     strftime(CASE WHEN date(e.saved, 'unixepoch', 'localtime')=date('now', 'localtime')
                                   THEN '%H:%M' ELSE '%m-%d %H:%M' END,
                              e.saved, 'unixepoch', 'localtime'),
-                    e.source, e.note, e.group_id, i.pixels, t.width, t.height, t.pixels
+                    e.source, e.note, e.group_id, i.pixels, t.width, t.height,
+                    CASE WHEN typeof(t.width)='integer' AND typeof(t.height)='integer'
+                         AND t.width BETWEEN 1 AND {THUMB_WIDTH} AND t.height BETWEEN 1 AND {THUMB_HEIGHT}
+                         AND typeof(t.pixels)='blob' AND length(t.pixels)=t.width*t.height*4
+                         THEN t.pixels END, coalesce(t.version, 0)=0
              FROM page JOIN entries e ON e.id=page.id
              LEFT JOIN source_icons i ON i.source=e.source
                  AND typeof(i.pixels)='blob' AND length(i.pixels)={ICON_SIZE}*{ICON_SIZE}*4
              LEFT JOIN thumbnails t ON t.id=e.id AND e.kind='image'
-                 AND typeof(t.width)='integer' AND typeof(t.height)='integer'
-                 AND t.width BETWEEN 1 AND {THUMB_WIDTH} AND t.height BETWEEN 1 AND {THUMB_HEIGHT}
-                 AND typeof(t.pixels)='blob' AND length(t.pixels)=t.width*t.height*4
              ORDER BY e.pinned DESC, e.seq DESC"
         );
         let mut stmt = self.db.prepare(&sql).map_err(error)?;
+        let mut outdated = Vec::new();
         let rows = stmt
             .query_map(params_from_iter(args), |row| {
                 let kind = match row.get::<_, String>(2)?.as_str() {
@@ -316,8 +353,12 @@ impl History {
                     }),
                     None => None,
                 };
+                let id = row.get(0)?;
+                if kind == Filter::Images && row.get::<_, bool>(14)? {
+                    outdated.push(id);
+                }
                 Ok(Summary {
-                    id: row.get(0)?,
+                    id,
                     label: row.get(1)?,
                     kind,
                     favorite: row.get(3)?,
@@ -332,31 +373,42 @@ impl History {
                 })
             })
             .map_err(error)?;
-        let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(error)?;
-        self.refresh_old_previews(&mut rows);
-        Ok(rows)
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(error)?;
+        Ok((rows, outdated))
     }
 
-    // 只处理当前这一页里仍停在旧 80×32 上限的图片。一次只解码一张，写成新预览后立刻丢掉原图。
-    fn refresh_old_previews(&self, rows: &mut [Summary]) {
-        for row in rows {
-            if row.kind != Filter::Images || !old_preview(row.thumbnail.as_ref()) {
-                continue;
-            }
-            if self.refreshed.borrow().contains(&row.id) {
-                continue;
-            }
-            match self.preview_from_original(row.id) {
-                Ok(Some(preview)) => {
-                    self.refreshed.borrow_mut().insert(row.id);
-                    row.thumbnail = Some(preview);
+    // 旧库才会按页启动。最多排队一张小图，避免与剪贴板写入争用同一队列。
+    pub fn rebuild_previews(dir: &Path, ids: Vec<i64>) -> std::io::Result<Receiver<(i64, Bitmap)>> {
+        let path = dir.join("history.sqlite3");
+        let (send, results) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("preview-cache".into())
+            .spawn(move || {
+                let Ok(db) = Connection::open(path) else {
+                    return;
+                };
+                if db
+                    .execute_batch(
+                        "PRAGMA foreign_keys=ON; PRAGMA cache_size=-512; PRAGMA busy_timeout=100;",
+                    )
+                    .is_err()
+                {
+                    return;
                 }
-                Ok(None) => {
-                    self.refreshed.borrow_mut().insert(row.id);
+                // 使用独立连接，不能再次执行启动时的迁移或历史清理。
+                let history = History {
+                    db,
+                    limits: Limits::default(),
+                };
+                for id in ids {
+                    if let Ok(Some(preview)) = history.preview_from_original(id) {
+                        if send.send((id, preview)).is_err() {
+                            break;
+                        }
+                    }
                 }
-                Err(_) => {}
-            }
-        }
+            })?;
+        Ok(results)
     }
 
     fn preview_from_original(&self, id: i64) -> Result<Option<Bitmap>, String> {
@@ -366,31 +418,129 @@ impl History {
         let preview = thumbnail(&bitmap);
         self.db
             .execute(
-                "INSERT INTO thumbnails(id, width, height, pixels) VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO thumbnails(id, width, height, pixels, version) VALUES (?1, ?2, ?3, ?4, 1)
                  ON CONFLICT(id) DO UPDATE SET
-                     width=excluded.width, height=excluded.height, pixels=excluded.pixels",
+                     width=excluded.width, height=excluded.height, pixels=excluded.pixels, version=1",
                 params![id, preview.width, preview.height, &preview.pixels],
             )
             .map_err(error)?;
         Ok(Some(preview))
     }
 
+    pub fn collection_id(&self) -> Result<Option<i64>, String> {
+        self.db
+            .query_row(
+                "SELECT (SELECT group_id FROM collection_target WHERE slot=1)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(error)
+    }
+
+    pub fn collection_name(&self) -> Result<Option<String>, String> {
+        self.db.query_row(
+            "SELECT (SELECT name FROM clip_groups JOIN collection_target ON group_id=id WHERE slot=1)",
+            [], |row| row.get(0)
+        ).map_err(error)
+    }
+
+    pub fn set_collection(&self, group: Option<i64>) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT INTO collection_target(slot, group_id) VALUES(1, ?)
+             ON CONFLICT(slot) DO UPDATE SET group_id=excluded.group_id",
+                [group],
+            )
+            .map_err(error)?;
+        Ok(())
+    }
+
     pub fn groups(&self) -> Result<Vec<(i64, String)>, String> {
+        Ok(self
+            .group_details()?
+            .into_iter()
+            .map(|g| (g.id, g.name))
+            .collect())
+    }
+
+    pub fn group_details(&self) -> Result<Vec<Group>, String> {
         let mut stmt = self
             .db
-            .prepare("SELECT id, name FROM clip_groups ORDER BY id")
+            .prepare("SELECT id, name, coalesce(icon, id % 8) FROM clip_groups ORDER BY id")
             .map_err(error)?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                Ok(Group {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    icon: row.get(2)?,
+                })
+            })
             .map_err(error)?;
         rows.collect::<rusqlite::Result<_>>().map_err(error)
     }
 
-    pub fn create_group(&mut self, name: &str) -> Result<i64, String> {
+    pub fn create_configured_group(
+        &mut self,
+        name: &str,
+        move_entry: Option<i64>,
+        collect: bool,
+    ) -> Result<i64, String> {
+        // 输入期间原记录可能已被清理，移入失败时一并撤销新分组和收集设置。
+        let tx = self.db.unchecked_transaction().map_err(error)?;
+        let id = self.create_group(name)?;
+        if let Some(entry) = move_entry {
+            self.assign(entry, Some(id))?;
+        }
+        if collect {
+            self.set_collection(Some(id))?;
+        }
+        tx.commit().map_err(error)?;
+        Ok(id)
+    }
+
+    fn group_name(name: &str) -> Result<&str, String> {
         let name = name.trim();
         if name.is_empty() || name.chars().any(char::is_control) || name.chars().count() > 128 {
             return Err("分组名应为 1 至 128 个可显示字符".into());
         }
+        Ok(name)
+    }
+
+    pub fn rename_group(&mut self, id: i64, name: &str) -> Result<(), String> {
+        let name = Self::group_name(name)?;
+        let changed = self
+            .db
+            .execute(
+                "UPDATE OR IGNORE clip_groups SET name=? WHERE id=?",
+                params![name, id],
+            )
+            .map_err(error)?;
+        if changed == 0 {
+            return Err("分组名已存在或分组已删除".into());
+        }
+        Ok(())
+    }
+
+    pub fn set_group_icon(&mut self, id: i64, icon: u8) -> Result<(), String> {
+        if icon >= 8 {
+            return Err("无效的分组图标".into());
+        }
+        let changed = self
+            .db
+            .execute(
+                "UPDATE clip_groups SET icon=? WHERE id=?",
+                params![icon, id],
+            )
+            .map_err(error)?;
+        if changed == 0 {
+            return Err("分组已删除".into());
+        }
+        Ok(())
+    }
+
+    pub fn create_group(&self, name: &str) -> Result<i64, String> {
+        let name = Self::group_name(name)?;
         let inserted = self
             .db
             .execute(
@@ -412,7 +562,7 @@ impl History {
         Ok(())
     }
 
-    pub fn assign(&mut self, id: i64, group: Option<i64>) -> Result<(), String> {
+    pub fn assign(&self, id: i64, group: Option<i64>) -> Result<(), String> {
         let changed = self
             .db
             .execute(
@@ -518,15 +668,25 @@ fn matching_entries(query: &str, filter: Filter) -> (String, Vec<Value>) {
         }
     }
     if !query.is_empty() {
-        conditions.push(
+        // 内置 lower 只处理 ASCII 字母。纯中文、数字和符号无需逐行转换整段正文。
+        let predicate = if query.bytes().any(|c| c.is_ascii_alphabetic()) {
             "(instr(lower(label), lower(:query)) > 0
               OR instr(lower(note), lower(:query)) > 0
               OR instr(lower(source), lower(:query)) > 0
               OR (kind<>'image' AND EXISTS (
                   SELECT 1 FROM contents WHERE contents.id=entries.id
                   AND instr(lower(body), lower(:query)) > 0
-              )))",
-        );
+              )))"
+        } else {
+            "(instr(label, :query) > 0
+              OR instr(note, :query) > 0
+              OR instr(source, :query) > 0
+              OR (kind<>'image' AND EXISTS (
+                  SELECT 1 FROM contents WHERE contents.id=entries.id
+                  AND instr(body, :query) > 0
+              )))"
+        };
+        conditions.push(predicate);
         args.push(Value::Text(query.to_owned()));
     }
     let mut sql = String::from("FROM entries");
@@ -548,6 +708,10 @@ fn migrate_summaries(tx: &Transaction) -> rusqlite::Result<()> {
              source TEXT PRIMARY KEY COLLATE NOCASE,
              pixels BLOB NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS collection_target (
+             slot INTEGER PRIMARY KEY CHECK(slot=1),
+             group_id INTEGER REFERENCES clip_groups(id) ON DELETE SET NULL
+         );
          CREATE TABLE IF NOT EXISTS thumbnails (
              id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
              width INTEGER NOT NULL,
@@ -555,6 +719,26 @@ fn migrate_summaries(tx: &Transaction) -> rusqlite::Result<()> {
              pixels BLOB NOT NULL
          );",
     )?;
+    // 小原图更新前后尺寸相同，不能仅靠宽高判断是否需要重新采样。
+    let versioned: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thumbnails') WHERE name='version')",
+        [],
+        |row| row.get(0),
+    )?;
+    // 旧分组未指定图标时仍按原来的 ID 规则绘制。
+    let has_icon: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('clip_groups') WHERE name='icon')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_icon {
+        tx.execute_batch(
+            "ALTER TABLE clip_groups ADD COLUMN icon INTEGER CHECK(icon BETWEEN 0 AND 7)",
+        )?;
+    }
+    if !versioned {
+        tx.execute_batch("ALTER TABLE thumbnails ADD COLUMN version INTEGER NOT NULL DEFAULT 0")?;
+    }
     for (name, definition) in [
         ("source", "TEXT COLLATE NOCASE NOT NULL DEFAULT '未知来源'"),
         ("note", "TEXT NOT NULL DEFAULT ''"),
@@ -664,27 +848,42 @@ fn image_size(width: u32, height: u32) -> Result<usize, String> {
     Ok(bytes)
 }
 
-fn old_preview(thumb: Option<&Bitmap>) -> bool {
-    let Some(thumb) = thumb else {
-        return true;
-    };
-    thumb.width <= OLD_THUMB_WIDTH && thumb.height <= OLD_THUMB_HEIGHT
-}
-
-// 原图已校验。等比缩小，按目标像素中心取样，不放大小图。
+// 按覆盖面积混合颜色。用目标宽高作为坐标单位，非整数缩放时边缘像素也按比例计入。
 fn thumbnail(bitmap: &Bitmap) -> Bitmap {
     let scale = (THUMB_WIDTH as f64 / bitmap.width as f64)
         .min(THUMB_HEIGHT as f64 / bitmap.height as f64)
         .min(1.0);
     let width = ((bitmap.width as f64 * scale).round() as u32).max(1);
     let height = ((bitmap.height as f64 * scale).round() as u32).max(1);
+    if (width, height) == (bitmap.width, bitmap.height) {
+        return Bitmap {
+            width,
+            height,
+            pixels: bitmap.pixels.clone(),
+        };
+    }
+    let area = u64::from(bitmap.width) * u64::from(bitmap.height);
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
-        let src_y = (2 * y + 1) * bitmap.height / (2 * height);
+        let top = y * bitmap.height;
+        let bottom = top + bitmap.height;
         for x in 0..width {
-            let src_x = (2 * x + 1) * bitmap.width / (2 * width);
-            let offset = ((src_y * bitmap.width + src_x) * 4) as usize;
-            pixels.extend_from_slice(&bitmap.pixels[offset..offset + 4]);
+            let left = x * bitmap.width;
+            let right = left + bitmap.width;
+            let mut sums = [0u64; 3];
+            for sy in top / height..bottom.div_ceil(height) {
+                let dy = bottom.min((sy + 1) * height) - top.max(sy * height);
+                for sx in left / width..right.div_ceil(width) {
+                    let dx = right.min((sx + 1) * width) - left.max(sx * width);
+                    let weight = u64::from(dx * dy);
+                    let offset = ((sy * bitmap.width + sx) * 4) as usize;
+                    for (channel, sum) in sums.iter_mut().enumerate() {
+                        *sum += u64::from(bitmap.pixels[offset + channel]) * weight;
+                    }
+                }
+            }
+            pixels.extend_from_slice(&sums.map(|sum| ((sum + area / 2) / area) as u8));
+            pixels.push(255);
         }
     }
     Bitmap {

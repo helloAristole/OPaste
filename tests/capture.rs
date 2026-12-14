@@ -122,9 +122,93 @@ fn every_pixel_weight_is_available_on_new_and_selected_marks() {
         assert_eq!(editor.marks[0].weight, width);
     }
     editor.apply(Action::Undo);
-    assert_eq!(editor.marks[0].weight, 49);
+    assert!(editor.marks.is_empty());
     editor.apply(Action::Redo);
     assert_eq!(editor.marks[0].weight, 50);
+}
+
+#[test]
+fn mosaic_box_and_brush_use_the_selected_block_size() {
+    use windows_sys::Win32::Graphics::Gdi::GetPixel;
+    let pixels = [0, 0, 0, 255, 255, 255, 255, 255].repeat(80 * 40 / 2);
+    let frame = capture::Frame::synthetic(80, 40, &pixels).unwrap();
+    let mut editor = Editor::new(80, 40);
+    editor.apply(Action::Full);
+    editor.apply(Action::Tool(Tool::Mosaic));
+    editor.apply(Action::MosaicBlock(16));
+    editor.begin(Point::new(4, 4));
+    editor.end(Point::new(60, 32));
+    frame.render_sample(&editor, |dc| unsafe {
+        assert_eq!(GetPixel(dc, 20, 12), 0x808080);
+        assert_ne!(GetPixel(dc, 70, 4), GetPixel(dc, 71, 4));
+    });
+    editor.apply(Action::Undo);
+    editor.apply(Action::MosaicBrush(true));
+    editor.begin(Point::new(8, 20));
+    editor.drag(Point::new(70, 20));
+    editor.end(Point::new(70, 20));
+    frame.render_sample(&editor, |dc| unsafe {
+        for x in 8..=70 {
+            assert_eq!(GetPixel(dc, x, 20), 0x808080, "x={x}");
+        }
+        assert_ne!(GetPixel(dc, 30, 2), GetPixel(dc, 31, 2));
+    });
+    assert_eq!(editor.marks[0].weight, 16);
+    assert!(!editor.marks[0].path.is_empty());
+}
+
+#[test]
+fn mosaic_fast_drag_covers_the_gap_between_mouse_events() {
+    use windows_sys::Win32::Graphics::Gdi::GetPixel;
+    let pixels = [0, 0, 0, 255, 255, 255, 255, 255].repeat(80 * 40 / 2);
+    let frame = capture::Frame::synthetic(80, 40, &pixels).unwrap();
+    let mut editor = Editor::new(80, 40);
+    editor.apply(Action::Full);
+    editor.apply(Action::Tool(Tool::Mosaic));
+    editor.apply(Action::MosaicBrush(true));
+    editor.begin(Point::new(8, 8));
+    editor.end(Point::new(72, 32));
+    frame.render_sample(&editor, |dc| unsafe {
+        assert_eq!(GetPixel(dc, 40, 20), GetPixel(dc, 41, 20));
+        assert_ne!(GetPixel(dc, 40, 8), GetPixel(dc, 41, 8));
+    });
+}
+
+#[test]
+fn undo_removes_each_resized_arrow_and_redo_restores_every_one() {
+    let mut editor = Editor::new(320, 200);
+    editor.apply(Action::Full);
+    editor.apply(Action::Tool(Tool::Arrow));
+    for (y, turns) in [(40, 1), (80, 4), (120, 2)] {
+        editor.begin(Point::new(20, y));
+        editor.end(Point::new(220, y));
+        for _ in 0..turns {
+            editor.wheel(240, false);
+        }
+    }
+    assert_eq!(
+        editor
+            .marks
+            .iter()
+            .map(|mark| mark.weight)
+            .collect::<Vec<_>>(),
+        vec![5, 13, 17]
+    );
+    for _ in 0..3 {
+        editor.apply(Action::Undo);
+    }
+    assert!(editor.marks.is_empty());
+    for _ in 0..3 {
+        editor.apply(Action::Redo);
+    }
+    assert_eq!(
+        editor
+            .marks
+            .iter()
+            .map(|mark| mark.weight)
+            .collect::<Vec<_>>(),
+        vec![5, 13, 17]
+    );
 }
 
 #[test]
@@ -163,6 +247,35 @@ fn wheel_accumulates_partial_steps_and_keeps_layer_size_and_opacity_separate() {
         assert_eq!((editor.size(), editor.opacity), (1, 100));
         editor.apply(Action::Weight(initial));
     }
+}
+
+#[test]
+fn wheel_resizes_the_just_finished_arrow_without_another_click() {
+    let mut editor = Editor::new(320, 200);
+    editor.apply(Action::Full);
+    editor.apply(Action::Tool(Tool::Arrow));
+    let frame = capture::Frame::synthetic(320, 200, &[255; 320 * 200 * 4]).unwrap();
+    editor.begin(Point::new(20, 40));
+    editor.end(Point::new(220, 40));
+    let initial = frame.render_sample(&editor, |_| {});
+    for (delta, weight) in [(120, 4), (120, 5), (240, 7), (-120, 6)] {
+        editor.wheel(delta, false);
+        assert_eq!(editor.marks[0].weight, weight);
+        assert!(editor.styled_outline().is_some());
+    }
+    assert!(frame.render_sample(&editor, |_| {}) != initial);
+    editor.wheel(-360, false);
+    assert!(frame.render_sample(&editor, |_| {}) == initial);
+
+    editor.begin(Point::new(20, 130));
+    editor.end(Point::new(220, 130));
+    editor.wheel(240, false);
+    assert_eq!((editor.marks[0].weight, editor.marks[1].weight), (3, 5));
+    editor.apply(Action::Undo);
+    assert_eq!(editor.marks.len(), 1);
+    assert_eq!(editor.marks[0].weight, 3);
+    editor.apply(Action::Redo);
+    assert_eq!(editor.marks[1].weight, 5);
 }
 
 #[test]

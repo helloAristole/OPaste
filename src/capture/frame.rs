@@ -207,15 +207,29 @@ impl Frame {
             _ => return Ok(None),
         };
         let area = editor.selection().ok_or("尚未选择截图区域")?;
-        // 导出直接在原图上重绘标注，避免裁剪全屏时同时持有三张大图。
-        drop(self.buffer);
+        // 马赛克和预览一样只采样冻屏原图，避免前面的标注污染色块。
+        let dc = self.buffer.dc;
         unsafe {
-            if !marks::draw(self.image.dc, area, editor, &self.thumbnail) || GdiFlush() == 0 {
+            if BitBlt(
+                dc,
+                area.left,
+                area.top,
+                area.width(),
+                area.height(),
+                self.image.dc,
+                area.left,
+                area.top,
+                SRCCOPY,
+            ) == 0
+                || !marks::draw(dc, area, editor, &self.image)
+                || GdiFlush() == 0
+            {
                 return Err("无法导出截图标注".into());
             }
         }
+        drop(self.image);
         drop(self.thumbnail);
-        let bitmap = area.crop(self.image.pixels(), self.image.width as usize)?;
+        let bitmap = area.crop(self.buffer.pixels(), self.buffer.width as usize)?;
         Ok(Some(match action {
             Action::Stick => Output::Stick(bitmap, None),
             Action::Ocr => Output::Ocr(bitmap),
@@ -252,7 +266,7 @@ impl Frame {
                     return false;
                 }
                 if let Some(area) = visible {
-                    if !marks::draw(dc, area, editor, &self.thumbnail) {
+                    if !marks::draw(dc, area, editor, &self.image) {
                         return false;
                     }
                 }

@@ -1,5 +1,5 @@
 use super::{Action, COPY, DELETE, FAVORITE, OCR, PASTE, PIN, PLAIN, STICK};
-use crate::history::History;
+use crate::history::{Group, History};
 use opaste::{Filter, Summary};
 
 const PAGE_SIZE: usize = 30;
@@ -12,7 +12,6 @@ pub(super) enum Hit {
     PinWindow,
     More,
     Filter(Filter),
-    Groups,
     AddGroup,
     Row(usize),
     Copy(usize),
@@ -38,18 +37,29 @@ impl Hit {
 /// 只保留当前页。所有行下标（包括鼠标命中）都相对于 rows。
 pub(crate) struct View {
     pub rows: Vec<Summary>,
+    pub(super) outdated: Vec<i64>,
     pub total: usize,
     pub page: usize,
     pub first: usize,
     pub selected: usize,
     pub(super) hover: Hit,
     pub filter: Filter,
-    pub group_name: String,
+    pub groups: Vec<Group>,
+    pub collecting: Option<String>,
+    pub recording: bool,
     pub pinned: bool,
     pub query: String,
 }
 
 impl View {
+    pub(super) fn group(&self, id: i64) -> Option<&Group> {
+        let index = self
+            .groups
+            .binary_search_by_key(&id, |group| group.id)
+            .ok()?;
+        self.groups.get(index)
+    }
+
     pub fn load(
         &mut self,
         db: &History,
@@ -58,12 +68,21 @@ impl View {
         page: usize,
     ) -> Result<(), String> {
         // 只在统计和读一页摘要之间保留快照，固定窗口不会长期占住 WAL。
-        let (total, page, rows) = db.snapshot(|db| {
+        let (total, page, (rows, outdated), collecting, groups) = db.snapshot(|db| {
             let total = db.count(query, filter)?;
             let page = page.min(total.saturating_sub(1) / PAGE_SIZE);
-            Ok((total, page, db.list(query, filter, page)?))
+            Ok((
+                total,
+                page,
+                db.cached_page(query, filter, page)?,
+                db.collection_name()?,
+                db.group_details()?,
+            ))
         })?;
+        self.collecting = collecting;
+        self.groups = groups;
         self.rows = rows;
+        self.outdated = outdated;
         self.total = total;
         self.page = page;
         self.first = 0;
@@ -134,13 +153,16 @@ impl Default for View {
     fn default() -> Self {
         Self {
             rows: vec![],
+            outdated: vec![],
             total: 0,
             page: 0,
             first: 0,
             selected: 0,
             hover: Hit::Nothing,
             filter: Filter::All,
-            group_name: String::new(),
+            groups: Vec::new(),
+            collecting: None,
+            recording: true,
             pinned: false,
             query: String::new(),
         }

@@ -60,7 +60,8 @@ impl Watch {
 }
 
 enum Job {
-    Save(Clip, String),
+    // 在接收复制事件时确定收集目标，避免图片编码期间切换分组导致错放。
+    Save(Clip, String, Option<i64>),
     SetLimits(Limits),
     Flush(SyncSender<()>),
 }
@@ -83,12 +84,12 @@ impl Writer {
                 let mut icons = Icons::default();
                 while let Ok(job) = jobs.recv() {
                     match job {
-                        Job::Save(clip, path) => {
+                        Job::Save(clip, path, group) => {
                             let result = if path.is_empty() {
-                                history.save(&clip)
+                                history.save_in_group(&clip, "", None, group)
                             } else {
                                 let (name, icon) = icons.lookup(&path);
-                                history.save_with_source(&clip, &name, icon)
+                                history.save_in_group(&clip, &name, icon, group)
                             };
                             if let Err(error) = result {
                                 if report.try_send(error).is_ok() {
@@ -114,12 +115,12 @@ impl Writer {
     }
 
     pub fn save(&self, clip: Clip) -> Result<(), String> {
-        self.save_from(clip, String::new())
+        self.save_from(clip, String::new(), None)
     }
 
-    pub fn save_from(&self, clip: Clip, path: String) -> Result<(), String> {
+    pub fn save_from(&self, clip: Clip, path: String, group: Option<i64>) -> Result<(), String> {
         self.queue
-            .try_send(Job::Save(clip, path))
+            .try_send(Job::Save(clip, path, group))
             .map_err(|e| match e {
                 mpsc::TrySendError::Full(_) => "历史写入繁忙，本次未记录".into(),
                 mpsc::TrySendError::Disconnected(_) => "历史写入线程已停止".into(),

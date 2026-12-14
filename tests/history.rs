@@ -234,6 +234,171 @@ fn deleting_group_only_unassigns_its_entries() {
 }
 
 #[test]
+fn group_edits_survive_restart_without_changing_membership_or_collection() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let id = db.create_group("常用语").unwrap();
+    db.create_group("资料").unwrap();
+    db.set_collection(Some(id)).unwrap();
+    db.save(&Clip::Text("你好".into())).unwrap();
+    assert_eq!(db.group_details().unwrap()[0].icon, (id % 8) as u8);
+    assert!(db.rename_group(id, "  ").is_err());
+    assert!(db.rename_group(id, "资料").is_err());
+    assert!(db.set_group_icon(id, 8).is_err());
+    db.rename_group(id, "  工作  ").unwrap();
+    db.set_group_icon(id, 7).unwrap();
+    drop(db);
+    let mut db = dir.open(Limits::default());
+    let group = &db.group_details().unwrap()[0];
+    assert_eq!((group.id, group.name.as_str(), group.icon), (id, "工作", 7));
+    assert_eq!(db.collection_name().unwrap().as_deref(), Some("工作"));
+    assert_eq!(db.count("", Filter::Group(id)).unwrap(), 1);
+    db.delete_group(id).unwrap();
+    assert!(db.rename_group(id, "旧草稿").is_err());
+    assert!(db.set_group_icon(id, 3).is_err());
+    assert_eq!(db.collection_id().unwrap(), None);
+    assert_eq!(db.count("", Filter::All).unwrap(), 1);
+}
+
+#[test]
+fn group_submission_keeps_original_entry_after_capture_and_rolls_back_if_missing() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    db.save(&Clip::Text("原记录".into())).unwrap();
+    let entry = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.save(&image()).unwrap();
+    let group = db
+        .create_configured_group("资料", Some(entry), true)
+        .unwrap();
+    let rows = db.list("", Filter::Group(group), 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, entry);
+    assert!(db
+        .create_configured_group("未完成", Some(-1), true)
+        .is_err());
+    assert_eq!(db.groups().unwrap(), [(group, "资料".into())]);
+    assert_eq!(db.collection_id().unwrap(), Some(group));
+}
+
+#[test]
+fn collection_persists_and_does_not_steal_records_from_other_groups() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let work = db.create_group("工作").unwrap();
+    let personal = db.create_group("个人").unwrap();
+    let text = Clip::Text("已有内容".into());
+    db.save(&text).unwrap();
+    db.set_collection(Some(work)).unwrap();
+    drop(db);
+
+    let mut db = dir.open(Limits::default());
+    assert_eq!(db.collection_name().unwrap().as_deref(), Some("工作"));
+    assert_eq!(db.count("", Filter::Group(work)).unwrap(), 0);
+    db.save(&text).unwrap();
+    db.save(&image()).unwrap();
+    assert_eq!(db.count("", Filter::Group(work)).unwrap(), 2);
+    db.set_collection(Some(personal)).unwrap();
+    db.save(&text).unwrap();
+    assert_eq!(db.count("", Filter::Group(work)).unwrap(), 2);
+    db.save(&Clip::Text("仅个人".into())).unwrap();
+    assert_eq!(db.count("", Filter::Group(personal)).unwrap(), 1);
+    db.set_collection(None).unwrap();
+    db.save(&Clip::Text("普通内容".into())).unwrap();
+    assert_eq!(db.count("", Filter::Group(personal)).unwrap(), 1);
+    db.set_collection(Some(work)).unwrap();
+    db.delete_group(work).unwrap();
+    assert_eq!(db.collection_id().unwrap(), None);
+    db.save_in_group(&Clip::Text("排队中的内容".into()), "", None, Some(work))
+        .unwrap();
+    assert_eq!(db.count("", Filter::All).unwrap(), 5);
+    assert_eq!(db.list("", Filter::All, 0).unwrap()[0].group_id, None);
+}
+
+#[test]
+fn panel_reads_old_cache_without_writing_and_background_worker_upgrades_it() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    db.save(&image()).unwrap();
+    let sql = dir.db();
+    sql.execute_batch("UPDATE thumbnails SET version=0, pixels=zeroblob(16);")
+        .unwrap();
+    let (page, ids) = db
+        .snapshot(|db| db.cached_page("", Filter::Images, 0))
+        .unwrap();
+    assert_eq!(ids, vec![page[0].id]);
+    assert_eq!(page[0].thumbnail.as_ref().unwrap().pixels[0], 0);
+    let results = History::rebuild_previews(&dir.0, ids).unwrap();
+    let (id, updated) = results
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(id, page[0].id);
+    assert_eq!(updated.pixels[0], 1);
+    assert!(results.recv().is_err());
+    assert!(db.cached_page("", Filter::Images, 0).unwrap().1.is_empty());
+}
+
+#[test]
+fn large_history_filters_and_paginates_one_hundred_thousand_records() {
+    let dir = TempDir::new();
+    let db = dir.open(Limits::default());
+    dir.db()
+        .execute_batch(
+            "BEGIN;
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+         INSERT INTO entries(id, digest, kind, label, saved, seq, bytes)
+         SELECT i, CAST(i AS BLOB), 'text', '笔记 ' || i, unixepoch(), i, 32 FROM n;
+         INSERT INTO contents(id, body)
+         SELECT id, label || CASE WHEN id%1000=0 THEN ' 会议纪要' ELSE ' 普通记录' END FROM entries;
+         COMMIT;",
+        )
+        .unwrap();
+    for (query, page, total, size) in [
+        ("", 0, 100000, 30),
+        ("", 3333, 100000, 10),
+        ("会议纪要", 0, 100, 30),
+    ] {
+        let start = std::time::Instant::now();
+        db.snapshot(|db| {
+            assert_eq!(db.count(query, Filter::All)?, total);
+            let (rows, pending) = db.cached_page(query, Filter::All, page)?;
+            assert_eq!(rows.len(), size);
+            assert!(pending.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        eprintln!(
+            "100k: query={query:?}, page={page}, count + summaries: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn thumbnail_preserves_thin_strokes_without_changing_the_original() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    // 每四列只有一列黑线，单点采样会漏掉整条线。
+    let mut pixels = vec![255; 1280 * 320 * 4];
+    for block in pixels.chunks_exact_mut(16) {
+        block[..3].fill(0);
+    }
+    let image = Clip::Image(Bitmap {
+        width: 1280,
+        height: 320,
+        pixels,
+    });
+    db.save(&image).unwrap();
+    let rows = db.list("", Filter::Images, 0).unwrap();
+    let preview = rows[0].thumbnail.as_ref().unwrap();
+    assert_eq!((preview.width, preview.height), (320, 80));
+    assert!(preview
+        .pixels
+        .chunks_exact(4)
+        .all(|p| p == [191, 191, 191, 255]));
+    assert_eq!(db.get(rows[0].id).unwrap(), image);
+}
+
+#[test]
 fn thumbnail_is_bounded_and_independent_of_original_and_content_budget() {
     let dir = TempDir::new();
     let mut db = dir.open(Limits::default());
@@ -257,8 +422,8 @@ fn thumbnail_is_bounded_and_independent_of_original_and_content_budget() {
     let rows = db.list("图片", Filter::Images, 0).unwrap();
     assert_eq!(rows.len(), 1);
     let preview = rows[0].thumbnail.as_ref().unwrap();
-    assert_eq!((preview.width, preview.height), (200, 50));
-    assert_eq!(preview.pixels, [5, 6, 7, 255].repeat(200 * 50));
+    assert_eq!((preview.width, preview.height), (320, 80));
+    assert_eq!(preview.pixels, [5, 6, 7, 255].repeat(320 * 80));
     assert!(db.get(rows[0].id).is_err());
 }
 
@@ -275,14 +440,16 @@ fn old_thumbnail_is_rebuilt_from_the_original_once() {
     let id = db.list("", Filter::Images, 0).unwrap()[0].id;
     dir.db()
         .execute(
-            "UPDATE thumbnails SET width=80, height=32, pixels=? WHERE id=?",
-            ([1u8, 2, 3, 255].repeat(80 * 32), id),
+            "UPDATE thumbnails SET width=200, height=50, pixels=?, version=0 WHERE id=?",
+            ([1u8, 2, 3, 255].repeat(200 * 50), id),
         )
         .unwrap();
     let first = db.list("", Filter::Images, 0).unwrap();
     let preview = first[0].thumbnail.as_ref().unwrap();
-    assert_eq!((preview.width, preview.height), (200, 50));
-    assert_eq!(preview.pixels, [5, 6, 7, 255].repeat(200 * 50));
+    assert_eq!((preview.width, preview.height), (320, 80));
+    assert_eq!(preview.pixels, [5, 6, 7, 255].repeat(320 * 80));
+    drop(db);
+    let db = dir.open(Limits::default());
     dir.db()
         .execute(
             "UPDATE thumbnails SET width=80, height=32, pixels=? WHERE id=?",
