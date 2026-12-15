@@ -1128,6 +1128,8 @@ unsafe fn image(dc: HDC, bitmap: &Bitmap, bounds: RECT) -> i32 {
         .min((bounds.bottom - bounds.top) as f64 / h as f64);
     let width = ((w as f64 * scale).round() as i32).max(1);
     let height = ((h as f64 * scale).round() as i32).max(1);
+    let previous = SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, null_mut());
     StretchDIBits(
         dc,
         (bounds.left + bounds.right - width) / 2,
@@ -1143,6 +1145,9 @@ unsafe fn image(dc: HDC, bitmap: &Bitmap, bounds: RECT) -> i32 {
         DIB_RGB_COLORS,
         SRCCOPY,
     );
+    if previous != 0 {
+        SetStretchBltMode(dc, previous);
+    }
     width
 }
 

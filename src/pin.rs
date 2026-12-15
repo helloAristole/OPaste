@@ -55,10 +55,10 @@ enum Content {
 
 /// 在有消息循环的 UI 线程调用。创建成功后立即返回，不接管主程序的退出流程。
 pub fn show(clip: Clip, auto_ocr: bool) -> Result<(), String> {
-    show_at(clip, None, auto_ocr)
+    show_at(clip, None, auto_ocr).map(|_| ())
 }
 
-pub fn show_at(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<(), String> {
+pub fn show_at(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<HWND, String> {
     let pin = create_hidden(clip, anchor, auto_ocr)?;
     let hwnd = pin.hwnd.get();
     unsafe {
@@ -85,7 +85,25 @@ pub fn show_at(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<(), 
             }
         }
     }
-    Ok(())
+    Ok(hwnd)
+}
+
+/// 截图浮层关闭时会把原来的剪贴板面板重新激活，贴图需要再回到它前面。
+pub fn raise(hwnd: HWND) {
+    unsafe {
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return;
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
 }
 
 fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc<Pin>, String> {

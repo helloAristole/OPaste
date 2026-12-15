@@ -13,7 +13,8 @@ const MAX_FILES: usize = 16_384;
 const MAX_IMAGE: usize = 64 * 1024 * 1024;
 const PAGE_SIZE: i64 = 30;
 const UNKNOWN_SOURCE: &str = "未知来源";
-const ICON_SIZE: u32 = 24;
+const ICON_SIZE: u32 = 96;
+const LEGACY_ICON_SIZE: u32 = 24;
 // 每页最多 30 张，未压缩预览合计不超过 6.6 MiB。
 const THUMB_WIDTH: u32 = 320;
 const THUMB_HEIGHT: u32 = 180;
@@ -372,7 +373,8 @@ impl History {
                          THEN t.pixels END, coalesce(t.version, 0)=0
              FROM page JOIN entries e ON e.id=page.id
              LEFT JOIN source_icons i ON i.source=e.source
-                 AND typeof(i.pixels)='blob' AND length(i.pixels)={ICON_SIZE}*{ICON_SIZE}*4
+                 AND typeof(i.pixels)='blob'
+                 AND length(i.pixels) IN ({ICON_SIZE}*{ICON_SIZE}*4, {LEGACY_ICON_SIZE}*{LEGACY_ICON_SIZE}*4)
              LEFT JOIN thumbnails t ON t.id=e.id AND e.kind='image'
              ORDER BY EXISTS(
                  SELECT 1 FROM entry_pins WHERE entry_id=e.id AND scope=:pin_scope
@@ -388,10 +390,18 @@ impl History {
                     "image" => Filter::Images,
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 };
-                let icon = row.get::<_, Option<Vec<u8>>>(10)?.map(|pixels| Bitmap {
-                    width: ICON_SIZE,
-                    height: ICON_SIZE,
-                    pixels,
+                let icon = row.get::<_, Option<Vec<u8>>>(10)?.map(|pixels| {
+                    let side = if pixels.len() == (LEGACY_ICON_SIZE * LEGACY_ICON_SIZE * 4) as usize
+                    {
+                        LEGACY_ICON_SIZE
+                    } else {
+                        ICON_SIZE
+                    };
+                    Bitmap {
+                        width: side,
+                        height: side,
+                        pixels,
+                    }
                 });
                 let thumbnail = match row.get(13)? {
                     Some(pixels) => Some(Bitmap {

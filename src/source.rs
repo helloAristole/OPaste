@@ -10,9 +10,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_ATTRIBUTE_REPARSE_POINT};
 use windows_sys::Win32::UI::Shell::ExtractIconExW;
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, DrawIconEx, PrivateExtractIconsW, DI_NORMAL, HICON,
+};
 
-const SIZE: i32 = 24;
+const SIZE: i32 = 96;
 const CAPACITY: usize = 16;
 
 #[derive(Default)]
@@ -86,12 +88,28 @@ fn extract_icon(path: &str) -> Option<Bitmap> {
         }
     }
 
+    let wide_path = wide(path);
     let mut icon = null_mut();
-    let count = unsafe { ExtractIconExW(wide(path).as_ptr(), 0, null_mut(), &mut icon, 1) };
+    unsafe {
+        // 按显示尺寸的数倍提取，避免把 16 像素小图标放大后发虚。
+        PrivateExtractIconsW(
+            wide_path.as_ptr(),
+            0,
+            SIZE,
+            SIZE,
+            &mut icon,
+            null_mut(),
+            1,
+            0,
+        );
+        if icon.is_null() {
+            ExtractIconExW(wide_path.as_ptr(), 0, &mut icon, null_mut(), 1);
+        }
+    }
     if icon.is_null() {
         return None;
     }
-    let result = if count == 1 { draw_icon(icon) } else { None };
+    let result = draw_icon(icon);
     unsafe { DestroyIcon(icon) };
     result
 }
@@ -212,10 +230,11 @@ mod tests {
         let result = draw_icon(icon);
         unsafe { DestroyIcon(icon) };
         let bitmap = result.unwrap();
-        assert_eq!((bitmap.width, bitmap.height), (24, 24));
-        assert_eq!(bitmap.pixels.len(), 24 * 24 * 4);
+        assert_eq!((bitmap.width, bitmap.height), (SIZE as u32, SIZE as u32));
+        assert_eq!(bitmap.pixels.len(), (SIZE * SIZE * 4) as usize);
         assert!(bitmap.pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
         assert_eq!(&bitmap.pixels[..4], &[255, 255, 255, 255]);
-        assert_eq!(&bitmap.pixels[92..96], &[0, 0, 0, 255]);
+        let right = ((SIZE - 1) * 4) as usize;
+        assert_eq!(&bitmap.pixels[right..right + 4], &[0, 0, 0, 255]);
     }
 }

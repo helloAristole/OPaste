@@ -402,8 +402,9 @@ impl App {
                 }
                 Some(capture::Output::Stick(bitmap, overlay)) => {
                     let anchor = overlay.as_ref().map(|window| window.anchor);
-                    pin::show_at(Clip::Image(bitmap), anchor, self.config.pin_ocr)?;
+                    let hwnd = pin::show_at(Clip::Image(bitmap), anchor, self.config.pin_ocr)?;
                     drop(overlay);
+                    pin::raise(hwnd);
                 }
                 Some(capture::Output::Ocr(bitmap)) => self.start_ocr(bitmap)?,
                 None => {}

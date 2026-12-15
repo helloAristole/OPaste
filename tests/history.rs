@@ -106,9 +106,9 @@ fn duplicate_changes_source_and_preserves_user_metadata() {
     let mut db = dir.open(Limits::default());
     let clip = Clip::Text("abc".into());
     let icon = Bitmap {
-        width: 24,
-        height: 24,
-        pixels: [1, 2, 3, 255].repeat(24 * 24),
+        width: 96,
+        height: 96,
+        pixels: [1, 2, 3, 255].repeat(96 * 96),
     };
     db.save_with_source(&clip, "before.exe", None).unwrap();
     let id = db.list("", Filter::All, 0).unwrap()[0].id;
@@ -154,9 +154,9 @@ fn invalid_cache_rows_do_not_hide_readable_content() {
     let dir = TempDir::new();
     let mut db = dir.open(Limits::default());
     let icon = Bitmap {
-        width: 24,
-        height: 24,
-        pixels: vec![255; 24 * 24 * 4],
+        width: 96,
+        height: 96,
+        pixels: vec![255; 96 * 96 * 4],
     };
     db.save_with_source(&image(), "unknown", Some(&icon))
         .unwrap();
@@ -517,7 +517,7 @@ fn plain_html_wrapper_becomes_text_and_real_markup_stays() {
     })
     .unwrap();
     let styled = format!(
-        "Version:1.0\r\n<html><body><!--StartFragment--><b>{plain}</b><!--EndFragment--></body></html>\0"
+        "Version:1.0\r\n<html><body><!--StartFragment--><b>重点</b>{plain}<!--EndFragment--></body></html>\0"
     );
     db.save(&Clip::Rich {
         text: plain.into(),

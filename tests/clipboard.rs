@@ -162,7 +162,7 @@ fn html_respects_document_and_selection_boundaries() {
         None
     );
     assert!(formatted_html(
-        html_format("<b>修改需求</b>").unwrap().as_slice(),
+        html_format("<b>修改</b>需求").unwrap().as_slice(),
         "修改需求"
     )
     .unwrap()
@@ -170,8 +170,24 @@ fn html_respects_document_and_selection_boundaries() {
     assert!(!opaste::html_has_formatting(
         &html_format("第一行<br>第二行").unwrap()
     ));
-    assert!(opaste::html_has_formatting(
+    assert!(!opaste::html_has_formatting(
         &html_format(r#"<a href="https://example.com">链接</a>"#).unwrap()
+    ));
+    assert!(!opaste::html_has_formatting(
+        &html_format("<code>evaluationservice</code>").unwrap()
+    ));
+    assert!(opaste::html_has_formatting(
+        &html_format(r#"<img src="shot.png">说明"#).unwrap()
+    ));
+    let plain_span = r#"<span style="font-weight: 400; color: rgb(36, 36, 36); text-decoration-color: rgb(36, 36, 36)">合法授权</span>"#;
+    assert!(!opaste::html_has_formatting(
+        &html_format(plain_span).unwrap()
+    ));
+    assert!(!opaste::html_has_formatting(
+        &html_format(r#"<span style="font-weight: 700">重点</span>"#).unwrap()
+    ));
+    assert!(opaste::html_has_formatting(
+        &html_format(r#"<span style="font-weight: 700">重点</span> 后面"#).unwrap()
     ));
 }
 
