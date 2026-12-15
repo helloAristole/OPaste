@@ -142,7 +142,7 @@ fn pixel(area: RECT, x: i32, y: i32, radius: i32, edge: u8) -> u32 {
     let remain = 1.0 - distance / radius as f32;
     let falloff = remain * remain * (3.0 - 2.0 * remain);
     let tone = u32::from(edge);
-    let peak = 32 + tone * 20 / 255;
+    let peak = 18 + tone * 12 / 255;
     let channel = |ink: u32, paper: u32| paper - (paper - ink) * tone / 255;
     let alpha = (peak as f32 * falloff).round() as u32;
     let premul = |value: u32| value * alpha / 255;

@@ -30,7 +30,8 @@ const KEYS: [i32; 3] = [HISTORY_KEY, CAPTURE_KEY, PIN_KEY];
 const LENS: i32 = 120;
 const WINDOWS_ONLY: i32 = 121;
 const PIN_OCR: i32 = 122;
-const CHECKBOXES: [i32; 4] = [STARTUP, LENS, WINDOWS_ONLY, PIN_OCR];
+const DARK_MODE: i32 = 123;
+const CHECKBOXES: [i32; 5] = [STARTUP, LENS, WINDOWS_ONLY, PIN_OCR, DARK_MODE];
 const TEXT_DAYS: i32 = 130;
 const IMAGE_DAYS: i32 = 131;
 const FILE_DAYS: i32 = 132;
@@ -40,14 +41,16 @@ const EXCLUDED: i32 = 140;
 const DEFAULTS: i32 = 150;
 const CLOSE: i32 = 160;
 const REQUEST: u32 = WM_APP + 40;
-const PAGE: u32 = 0xffffff;
-const SIDEBAR: u32 = 0xf5f7fb;
-const INK: u32 = 0x172338;
-const MUTED: u32 = 0x64738a;
-const LINE: u32 = 0xe1e6ef;
-const BLUE: u32 = 0x2563eb;
-const BLUE_DOWN: u32 = 0x194bc5;
-const SELECTED: u32 = 0xe3ecff;
+fn ui() -> opaste::Palette {
+    #[cfg(test)]
+    {
+        opaste::LIGHT
+    }
+    #[cfg(not(test))]
+    {
+        opaste::palette()
+    }
+}
 const SIDE: i32 = 208;
 
 pub enum Action {
@@ -334,6 +337,7 @@ impl Window {
             (LENS, config.show_lens),
             (WINDOWS_ONLY, config.windows_only),
             (PIN_OCR, config.pin_ocr),
+            (DARK_MODE, config.dark_mode),
         ] {
             unsafe { CheckDlgButton(self.hwnd, id, u32::from(enabled)) };
         }
@@ -389,6 +393,7 @@ impl Window {
             show_lens: checked(LENS),
             windows_only: checked(WINDOWS_ONLY),
             pin_ocr: checked(PIN_OCR),
+            dark_mode: checked(DARK_MODE),
         })
     }
 
@@ -476,7 +481,7 @@ impl Chrome {
             symbols: font(17, FW_NORMAL as i32, "Segoe MDL2 Assets"),
             body: font(14, FW_NORMAL as i32, family),
             small: font(13, FW_NORMAL as i32, family),
-            white: unsafe { CreateSolidBrush(bgr(PAGE)) },
+            white: unsafe { CreateSolidBrush(bgr(ui().page)) },
             dpi,
             section: Cell::new(section),
         };
@@ -553,7 +558,7 @@ const NAV: [(&str, &str, &str); 5] = [
 impl Row {
     fn key_badge(&self, dpi: i32) -> Option<(RECT, &'static str, u32, u32)> {
         let (icon, ink, fill) = match self.id {
-            HISTORY_KEY => (NAV[0].1, BLUE, 0xeaf2ff),
+            HISTORY_KEY => (NAV[0].1, ui().blue, 0xeaf2ff),
             CAPTURE_KEY => (NAV[2].1, 0x00846f, 0xe5f7f3),
             PIN_KEY => (NAV[3].1, 0x7653d5, 0xf1edff),
             _ => return None,
@@ -587,6 +592,12 @@ fn form(dpi: i32, page: i32) -> Form {
                 "剪贴板历史",
                 "仅保存在本机，未加密。记录开关立即生效。",
                 TOGGLE,
+                false,
+            ),
+            (
+                "黑夜模式",
+                "关闭时使用白天模式。保存后，剪贴板、截图和设置一起切换。",
+                DARK_MODE,
                 false,
             ),
         ],
@@ -781,6 +792,7 @@ unsafe fn layout_window(hwnd: HWND, center: bool) {
         LENS,
         WINDOWS_ONLY,
         PIN_OCR,
+        DARK_MODE,
         TEXT_DAYS,
         IMAGE_DAYS,
         FILE_DAYS,
@@ -936,11 +948,11 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         return;
     };
     let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (width * height) as usize);
-    pixels.fill(PAGE);
+    pixels.fill(ui().page);
     let side = p(SIDE);
-    round(pixels, width, rect(0, 0, side, height), 0, SIDEBAR);
-    round(pixels, width, rect(side - 1, 0, 1, height), 0, LINE);
-    round(pixels, width, rect(side, p(548), width - side, 1), 0, LINE);
+    round(pixels, width, rect(0, 0, side, height), 0, ui().sidebar);
+    round(pixels, width, rect(side - 1, 0, 1, height), 0, ui().line);
+    round(pixels, width, rect(side, p(548), width - side, 1), 0, ui().line);
     let status = window_text(hwnd, STATUS);
     round(
         pixels,
@@ -950,20 +962,20 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         if status == "正在记录" {
             0x16a278
         } else {
-            MUTED
+            ui().muted
         },
     );
-    round(pixels, width, form.card, px(chrome.dpi, 12), LINE);
+    round(pixels, width, form.card, px(chrome.dpi, 14), ui().line);
     round(
         pixels,
         width,
         inset(form.card, 1),
-        px(chrome.dpi, 11),
+        px(chrome.dpi, 13),
         0xffffff,
     );
     for (index, item) in form.nav.iter().enumerate() {
         if index as i32 == page {
-            round(pixels, width, *item, p(9), SELECTED);
+            round(pixels, width, *item, p(9), ui().selected);
         }
     }
     let focus = GetDlgCtrlID(GetFocus());
@@ -975,11 +987,11 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
             round(pixels, width, tile, p(11), fill);
             let alt = key_modifier(row.control, chrome.dpi);
             round(pixels, width, alt, p(8), 0xdce2ec);
-            round(pixels, width, inset(alt, 1), p(7), SIDEBAR);
+            round(pixels, width, inset(alt, 1), p(7), ui().sidebar);
         }
-        let color = if focus == row.id { BLUE } else { 0xcbd4e2 };
+        let color = if focus == row.id { ui().blue } else { 0xcbd4e2 };
         if focus == row.id {
-            round(pixels, width, inset(row.control, -p(3)), p(11), SELECTED);
+            round(pixels, width, inset(row.control, -p(3)), p(11), ui().selected);
         }
         round(pixels, width, row.control, px(chrome.dpi, 8), color);
         round(
@@ -995,7 +1007,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         let left = row.area.left + px(chrome.dpi, 20);
         let right = row.area.right - px(chrome.dpi, 20);
         if (0..height).contains(&y) {
-            pixels[(y * width + left) as usize..(y * width + right) as usize].fill(0xeef0f3);
+            pixels[(y * width + left) as usize..(y * width + right) as usize].fill(ui().line);
         }
     }
     SetBkMode(mem, TRANSPARENT as i32);
@@ -1014,7 +1026,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
     text(
         mem,
         chrome.title,
-        INK,
+        ui().ink,
         rect(p(65), p(21), p(120), p(24)),
         "OPaste",
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1022,7 +1034,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
     text(
         mem,
         chrome.small,
-        MUTED,
+        ui().muted,
         rect(p(79), p(47), p(120), p(20)),
         &status,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1036,7 +1048,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         text(
             mem,
             chrome.symbols,
-            if selected { BLUE } else { MUTED },
+            if selected { ui().blue } else { ui().muted },
             symbol,
             NAV[index].1,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -1044,7 +1056,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         text(
             mem,
             chrome.body,
-            if selected { BLUE_DOWN } else { INK },
+            if selected { ui().blue_down } else { ui().ink },
             label,
             NAV[index].0,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1053,7 +1065,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
     text(
         mem,
         chrome.heading,
-        INK,
+        ui().ink,
         form.title,
         NAV[page as usize].0,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1061,7 +1073,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
     text(
         mem,
         chrome.small,
-        MUTED,
+        ui().muted,
         rect(form.card.left, p(61), p(620), p(22)),
         NAV[page as usize].2,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1079,7 +1091,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         text(
             mem,
             chrome.small,
-            MUTED,
+            ui().muted,
             rect(
                 form.card.left + p(2),
                 form.card.bottom + p(16),
@@ -1093,7 +1105,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
     text(
         mem,
         chrome.small,
-        MUTED,
+        ui().muted,
         rect(form.card.left, p(566), p(350), p(36)),
         concat!("OPaste  ", env!("CARGO_PKG_VERSION"), "   ·   Windows"),
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -1116,7 +1128,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         text(
             mem,
             if key { chrome.title } else { chrome.body },
-            INK,
+            ui().ink,
             rect(left, top, right - left, p(22)),
             row.title,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1124,7 +1136,7 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
         text(
             mem,
             chrome.small,
-            MUTED,
+            ui().muted,
             rect(left, top + p(25), right - left, p(20)),
             row.detail,
             DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
@@ -1133,13 +1145,13 @@ unsafe fn paint(hwnd: HWND, target: HDC) {
             let centered = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
             text(mem, chrome.symbols, ink, tile, icon, centered);
             let alt = key_modifier(row.control, chrome.dpi);
-            text(mem, chrome.body, INK, alt, "Alt", centered);
+            text(mem, chrome.body, ui().ink, alt, "Alt", centered);
             let plus = RECT {
                 left: alt.right,
                 right: row.control.left,
                 ..alt
             };
-            text(mem, chrome.body, MUTED, plus, "+", centered);
+            text(mem, chrome.body, ui().muted, plus, "+", centered);
         }
     }
     BitBlt(target, 0, 0, width, height, mem, 0, 0, SRCCOPY);
@@ -1177,16 +1189,16 @@ unsafe fn paint_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
     };
     let pixels =
         std::slice::from_raw_parts_mut(bits.cast::<u32>(), (area.right * area.bottom) as usize);
-    let backdrop = if id == DEFAULTS { SIDEBAR } else { PAGE };
+    let backdrop = if id == DEFAULTS { ui().sidebar } else { ui().page };
     pixels.fill(backdrop);
     let (fill, label, solid) = if id == IDOK {
-        (if pressed { BLUE_DOWN } else { BLUE }, 0xffffff, true)
+        (if pressed { ui().blue_down } else { ui().blue }, 0xffffff, true)
     } else if id == DEFAULTS {
-        (if pressed { 0xffe7e7 } else { SIDEBAR }, 0xb7464c, true)
+        (if pressed { 0xffe7e7 } else { ui().sidebar }, 0xb7464c, true)
     } else if id == CLOSE {
-        (backdrop, MUTED, false)
+        (backdrop, ui().muted, false)
     } else {
-        (if pressed { 0xeef1f5 } else { 0xffffff }, INK, false)
+        (if pressed { 0xeef1f5 } else { 0xffffff }, ui().ink, false)
     };
     if id != CLOSE {
         round(
@@ -1194,7 +1206,7 @@ unsafe fn paint_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
             area.right,
             area,
             px(chrome.dpi, 8),
-            if solid { fill } else { LINE },
+            if solid { fill } else { ui().line },
         );
         if !solid {
             round(pixels, area.right, inset(area, 1), px(chrome.dpi, 7), fill);
@@ -1306,7 +1318,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let chrome = chrome(hwnd);
-            SetTextColor(wp as HDC, bgr(INK));
+            SetTextColor(wp as HDC, bgr(ui().ink));
             SetBkColor(wp as HDC, bgr(0xffffff));
             return chrome.white as isize;
         }

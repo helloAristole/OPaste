@@ -185,6 +185,7 @@ struct App {
 impl App {
     fn open(dir: &Path) -> Result<Self, String> {
         let config = settings::load(dir)?;
+        opaste::set_dark_mode(config.dark_mode);
         let tray = tray::Tray::create(config.keys)?;
         let history = History::open(dir, config.limits)?;
         let writer = Writer::start(History::open(dir, config.limits)?, tray.hwnd)?;
@@ -479,6 +480,10 @@ impl App {
         })?;
         let limits_changed = self.config.limits != next.limits;
         self.config = next;
+        opaste::set_dark_mode(self.config.dark_mode);
+        if let Some(panel) = &self.panel {
+            panel.redraw();
+        }
         self.preferences = None;
         if limits_changed {
             self.history.limits = self.config.limits;

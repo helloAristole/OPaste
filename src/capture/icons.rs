@@ -4,7 +4,7 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::*;
 
-use super::{center, Action, Area, Tool, BLUE, BUTTONS, INK, TINT, WHITE};
+use super::{accent, center, ink, tint, Action, Area, Tool, BUTTONS, WHITE};
 
 const SCALE: i32 = 4;
 
@@ -91,8 +91,8 @@ impl Icons {
         let width = self.size as usize;
         let scale = SCALE as usize;
         let stride = width * scale;
-        let ink = if action == Action::Copy { BLUE } else { INK };
-        for (fg, bg) in [(ink, WHITE), (BLUE, TINT)] {
+        let ink = if action == Action::Copy { accent() } else { ink() };
+        for (fg, bg) in [(ink, WHITE), (accent(), tint())] {
             // 4×4 的黑白采样只有 17 个覆盖率，预先换算成 32 位 DIB 的 BGR 字节序。
             let mut shades = [0u32; 17];
             for (coverage, shade) in shades.iter_mut().enumerate() {
@@ -153,7 +153,7 @@ impl Icons {
         if saved != 0 {
             SelectObject(dc, GetStockObject(DC_PEN));
             SelectObject(dc, GetStockObject(NULL_BRUSH));
-            let color = if highlight { BLUE } else { INK };
+            let color = if highlight { accent() } else { ink() };
             SetDCPenColor(dc, color);
             draw(dc, BUTTONS[index].1, x, y, size, color);
             RestoreDC(dc, saved);

@@ -136,6 +136,82 @@ impl Default for Limits {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub page: u32,
+    pub sidebar: u32,
+    pub card: u32,
+    pub ink: u32,
+    pub icon: u32,
+    pub meta: u32,
+    pub muted: u32,
+    pub blue: u32,
+    pub blue_down: u32,
+    pub gold: u32,
+    pub line: u32,
+    pub wash: u32,
+    pub hover: u32,
+    pub selected: u32,
+    pub tooltip: u32,
+    pub on_tooltip: u32,
+}
+
+pub const LIGHT: Palette = Palette {
+    page: 0xf3f5f8,
+    sidebar: 0xf7f8fa,
+    card: 0xffffff,
+    ink: 0x1c2430,
+    icon: 0x5c6b80,
+    meta: 0x8b98a8,
+    muted: 0x6d7c90,
+    blue: 0x2f6fed,
+    blue_down: 0x245fd4,
+    gold: 0xe39b16,
+    line: 0xe6ebf2,
+    wash: 0xeef3ff,
+    hover: 0xf3f5f8,
+    selected: 0xeef3ff,
+    tooltip: 0x1c2430,
+    on_tooltip: 0xffffff,
+};
+
+const DARK: Palette = Palette {
+    page: 0x1b1f26,
+    sidebar: 0x15181e,
+    card: 0x242933,
+    ink: 0xe8eef6,
+    icon: 0xb7c2d0,
+    meta: 0x93a0b0,
+    muted: 0x8b98a8,
+    blue: 0x7aabff,
+    blue_down: 0x5b92f5,
+    gold: 0xf0b429,
+    line: 0x3a4352,
+    wash: 0x243044,
+    hover: 0x2e3642,
+    selected: 0x243044,
+    tooltip: 0x11141a,
+    on_tooltip: 0xf4f7fb,
+};
+
+pub fn set_dark_mode(enabled: bool) {
+    DARK_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn palette() -> Palette {
+    if DARK_MODE.load(std::sync::atomic::Ordering::Relaxed) {
+        DARK
+    } else {
+        LIGHT
+    }
+}
+
+pub fn colorref(rgb: u32) -> u32 {
+    ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
+}
+
+static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }

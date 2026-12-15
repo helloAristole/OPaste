@@ -15,10 +15,10 @@ use crate::recognition::Recognition;
 pub(super) const TIMER: usize = 41;
 
 const WHITE: u32 = 0xffffff;
-const INK: u32 = 0x44352a;
-const MUTED: u32 = 0x8d8074;
-const BLUE: u32 = 0xef7415;
-const BORDER: u32 = 0xe3dbd4;
+const INK: u32 = 0x30241c;
+const MUTED: u32 = 0xa8988b;
+const BLUE: u32 = 0xed6f2f;
+const BORDER: u32 = 0xf2ebe6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {

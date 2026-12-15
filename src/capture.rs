@@ -681,7 +681,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let color = if annotation {
                 editor.borrow().color
             } else {
-                0x44352a
+                0x30241c
             };
             let background = if annotation { text::PAPER } else { 0xffffff };
             SetTextColor(dc, color);

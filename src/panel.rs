@@ -247,7 +247,7 @@ impl Window {
         Ok(())
     }
 
-    fn redraw(&self) {
+    pub(crate) fn redraw(&self) {
         FRAME.with_borrow(|frame| {
             if let Some(frame) = frame {
                 frame.render(&self.view);

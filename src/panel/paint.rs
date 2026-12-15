@@ -15,13 +15,17 @@ use glyphs::Canvas;
 
 // DIB 中的 B、G、R 三个字节对应 0xRRGGBB；只在调用 SetTextColor 时转换。
 const WHITE: u32 = 0xffffff;
-const PAGE: u32 = 0xf5f7fb;
-const INK: u32 = 0x192538;
-const ICON: u32 = 0x506079;
-const META: u32 = 0x52627a;
-const MUTED: u32 = 0x63738a;
-const BLUE: u32 = 0x245fdd;
-const GOLD: u32 = 0xe79b14;
+
+fn tone() -> opaste::Palette {
+    #[cfg(test)]
+    {
+        opaste::LIGHT
+    }
+    #[cfg(not(test))]
+    {
+        opaste::palette()
+    }
+}
 const PAGE_SIZE: usize = 30;
 const CARD_GAP: i32 = 8;
 const CARD_STEP: i32 = 120;
@@ -524,20 +528,21 @@ impl Paint {
 
     fn chrome(&self, canvas: &mut Canvas, view: &View) {
         let p = |n| self.px(n);
+        let t = tone();
         let border = if view.hover == Hit::Search {
-            0x7ba6fb
+            t.blue
         } else {
-            0xd8e0eb
+            t.line
         };
         canvas.round(self.search, p(10), border);
-        canvas.round(inset(self.search, p(1)), p(9), WHITE);
+        canvas.round(inset(self.search, p(1)), p(9), t.card);
         let lens = RECT {
             right: self.search.left + p(36),
             ..self.search
         };
-        canvas.icon(lens, p(19), Hit::Search, MUTED);
+        canvas.icon(lens, p(19), Hit::Search, t.muted);
         let divider = 127 + 35 * self.group_count(view) as i32;
-        canvas.round(rect(p(divider), p(65), p(1), p(16)), 0, 0xd8dfeb);
+        canvas.round(rect(p(divider), p(65), p(1), p(16)), 0, t.line);
         for (hit, area) in self.toolbar(view) {
             let active = match hit {
                 Hit::Filter(f) => view.filter == f,
@@ -545,17 +550,17 @@ impl Paint {
                 _ => false,
             };
             let mut color = match hit {
-                Hit::PinWindow | Hit::More | Hit::Help => INK,
-                _ => ICON,
+                Hit::PinWindow | Hit::More | Hit::Help => t.ink,
+                _ => t.icon,
             };
             if !Self::enabled(view, hit) {
-                color = 0xcdd1d8;
+                color = t.meta;
             } else if active {
-                canvas.round(area, p(9), 0xdfeaff);
-                color = BLUE;
+                canvas.round(area, p(9), t.wash);
+                color = t.blue;
             } else if hit == view.hover {
-                canvas.round(area, p(9), 0xe8edf6);
-                color = BLUE;
+                canvas.round(area, p(9), t.hover);
+                color = t.ink;
             }
             let size = match hit {
                 Hit::Prev | Hit::Next | Hit::More => p(17),
@@ -574,7 +579,7 @@ impl Paint {
         if view.rows.is_empty() {
             let y = (self.list.top + self.list.bottom) / 2 - p(47);
             let area = rect(self.surface.width / 2 - p(26), y, p(52), p(52));
-            canvas.round(area, p(15), 0xe4edff);
+            canvas.round(area, p(16), t.wash);
             let icon = if view.query.is_empty() {
                 Hit::Filter(view.filter)
             } else {
@@ -582,9 +587,9 @@ impl Paint {
             };
             let icon = Self::glyph(view, icon);
             if matches!(icon, Hit::Filter(Filter::Favorites)) {
-                canvas.icon_solid(area, p(28), icon, BLUE);
+                canvas.icon_solid(area, p(28), icon, t.blue);
             } else {
-                canvas.icon(area, p(28), icon, BLUE);
+                canvas.icon(area, p(28), icon, t.blue);
             }
         } else if view.total > self.count {
             let height = self.list.bottom - self.list.top;
@@ -599,25 +604,26 @@ impl Paint {
             canvas.round(
                 rect(self.surface.width - p(6), y, p(3), thumb),
                 p(2),
-                0xd6d9de,
+                0xd5dbe3,
             );
         }
     }
 
     fn card_background(&self, canvas: &mut Canvas, view: &View, i: usize) {
         let p = |n| self.px(n);
+        let t = tone();
         let row = &view.rows[i];
         let card = self.card(i - view.first);
         let hover = view.hover.row() == Some(i);
         let (border, background) = if view.selected == i {
-            (0x82a9fb, 0xfafdff)
+            (t.blue, t.wash)
         } else if hover {
-            (0xc1d2eb, WHITE)
+            (t.line, t.card)
         } else {
-            (0xe1e7f0, WHITE)
+            (t.line, t.card)
         };
-        canvas.round(card, p(13), border);
-        canvas.round(inset(card, p(1)), p(12), background);
+        canvas.round(card, p(16), border);
+        canvas.round(inset(card, p(1)), p(15), background);
         if view.deleting == Some(row.id) {
             let icon = rect(card.left + p(12), card.top + p(10), p(28), p(28));
             canvas.round(icon, p(8), 0xffeded);
@@ -651,25 +657,25 @@ impl Paint {
                 Filter::Images => 0x16a27e,
                 Filter::Files => 0xd99527,
                 _ if row.html => 0x8157d8,
-                _ => BLUE,
+                _ => t.blue,
             };
             canvas.icon(area, p(19), Hit::Filter(row.kind), color);
         }
         for (hit, area) in self.actions(card, view, i) {
             let mut color = match hit {
-                Hit::Favorite(_) if row.favorite => GOLD,
-                Hit::Pin(_) if row.pinned => BLUE,
-                _ => META,
+                Hit::Favorite(_) if row.favorite => t.gold,
+                Hit::Pin(_) if row.pinned => t.blue,
+                _ => t.meta,
             };
             if view.hover == hit {
                 if hit == Hit::Delete(i) {
                     color = 0xd64145;
                     canvas.round(area, p(6), 0xffeded);
                 } else {
-                    if color == META {
-                        color = BLUE;
+                    if color == t.meta {
+                        color = t.blue;
                     }
-                    canvas.round(area, p(6), 0xe5efff);
+                    canvas.round(area, p(6), t.hover);
                 }
             }
             let solid = matches!(hit, Hit::Favorite(_) if row.favorite)
@@ -748,13 +754,14 @@ impl Paint {
         }
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(NULL_PEN));
-        SetDCBrushColor(dc, INK.swap_bytes() >> 8);
+        let t = tone();
+        SetDCBrushColor(dc, t.tooltip.swap_bytes() >> 8);
         RoundRect(dc, x, y, x + width, y + height, p(12), p(12));
         text(
             dc,
             rect(x + p(6), y, width - p(12), height),
             hint,
-            WHITE,
+            t.on_tooltip,
             DT_CENTER,
         );
         RestoreDC(dc, saved);
@@ -762,6 +769,7 @@ impl Paint {
 
     unsafe fn content(&self, view: &View) {
         let p = |n| self.px(n);
+        let t = tone();
         let dc = self.surface.dc;
         DrawIconEx(
             dc,
@@ -775,12 +783,12 @@ impl Paint {
             DI_NORMAL,
         );
         SelectObject(dc, self.brand.0);
-        text(dc, rect(p(51), p(15), p(80), p(33)), "OPaste", INK, DT_LEFT);
+        text(dc, rect(p(51), p(15), p(80), p(33)), "OPaste", t.ink, DT_LEFT);
         SelectObject(dc, self.edit_font());
         if view.query.is_empty() {
-            text(dc, self.edit_rect(), "搜索剪贴板", MUTED, DT_LEFT);
+            text(dc, self.edit_rect(), "搜索剪贴板", t.muted, DT_LEFT);
         } else {
-            text(dc, self.edit_rect(), &view.query, INK, DT_LEFT);
+            text(dc, self.edit_rect(), &view.query, t.ink, DT_LEFT);
         }
         SelectObject(dc, self.small.0);
         let footer = rect(
@@ -796,7 +804,7 @@ impl Paint {
                 dc,
                 footer,
                 &format!("收集到：{group}  ·  共 {} 项", view.total),
-                BLUE,
+                t.blue,
                 DT_LEFT,
             );
         } else if view.total > PAGE_SIZE {
@@ -809,11 +817,11 @@ impl Paint {
                     view.total,
                     view.page + 1
                 ),
-                MUTED,
+                t.muted,
                 DT_LEFT,
             );
         } else {
-            text(dc, footer, &format!("共 {} 项", view.total), MUTED, DT_LEFT);
+            text(dc, footer, &format!("共 {} 项", view.total), t.muted, DT_LEFT);
         }
         if view.rows.is_empty() {
             let y = (self.list.top + self.list.bottom) / 2 + p(12);
@@ -835,7 +843,7 @@ impl Paint {
                 dc,
                 rect(0, y, self.surface.width, p(28)),
                 message,
-                INK,
+                t.ink,
                 DT_CENTER,
             );
             SelectObject(dc, self.small.0);
@@ -843,7 +851,7 @@ impl Paint {
                 dc,
                 rect(p(10), y + p(32), self.surface.width - p(20), p(24)),
                 detail,
-                MUTED,
+                t.muted,
                 DT_CENTER,
             );
         } else {
@@ -859,7 +867,7 @@ impl Paint {
                         dc,
                         rect(left + p(36), card.top + p(10), right - left - p(36), p(28)),
                         "删除这条记录？",
-                        INK,
+                        t.ink,
                         DT_LEFT,
                     );
                     SelectObject(dc, self.small.0);
@@ -878,7 +886,7 @@ impl Paint {
                         dc,
                         rect(left, card.top + p(40), right - left, p(22)),
                         preview,
-                        META,
+                        t.meta,
                         DT_LEFT,
                     );
                     let [(_, cancel), (_, delete)] = self.delete_buttons(card);
@@ -891,10 +899,10 @@ impl Paint {
                             cancel.bottom - cancel.top,
                         ),
                         "不会删除原文件",
-                        MUTED,
+                        t.muted,
                         DT_LEFT,
                     );
-                    text(dc, cancel, "取消", BLUE, DT_CENTER);
+                    text(dc, cancel, "取消", t.blue, DT_CENTER);
                     text(dc, delete, "删除", WHITE, DT_CENTER);
                     continue;
                 }
@@ -928,10 +936,10 @@ impl Paint {
                     dc,
                     rect(left + p(26), top, p(46), p(26)),
                     kind,
-                    META,
+                    t.meta,
                     DT_LEFT,
                 );
-                text(dc, self.time_rect(card, view, i), &row.time, META, DT_RIGHT);
+                text(dc, self.time_rect(card, view, i), &row.time, t.meta, DT_RIGHT);
                 if !row.source.is_empty() && row.source != "未知来源" {
                     let marks = self.actions(card, view, i);
                     let copy = marks
@@ -947,7 +955,7 @@ impl Paint {
                             dc,
                             rect(start, top, end - start, p(26)),
                             source,
-                            MUTED,
+                            t.muted,
                             DT_LEFT,
                         );
                     }
@@ -964,7 +972,7 @@ impl Paint {
                     {
                         image(dc, thumbnail, body);
                     } else {
-                        text(dc, body, "单击查看原图", MUTED, DT_CENTER);
+                        text(dc, body, "单击查看原图", t.muted, DT_CENTER);
                     }
                 } else {
                     let title = if row.note.is_empty() {
@@ -973,7 +981,7 @@ impl Paint {
                         &row.note
                     };
                     SelectObject(dc, self.body.0);
-                    text_wrap(dc, body, title, INK);
+                    text_wrap(dc, body, title, t.ink);
                 }
             }
         }
@@ -985,6 +993,7 @@ impl Paint {
             return;
         };
         let p = |n| self.px(n);
+        let t = tone();
         SelectObject(dc, self.edit_font());
         if view.more_confirm {
             text(
@@ -996,7 +1005,7 @@ impl Paint {
                     p(24),
                 ),
                 "清空当前所有记录？",
-                INK,
+                t.ink,
                 DT_LEFT,
             );
             SelectObject(dc, self.small.0);
@@ -1009,16 +1018,16 @@ impl Paint {
                     p(22),
                 ),
                 "不会删除原文件",
-                MUTED,
+                t.muted,
                 DT_LEFT,
             );
             let [(_, cancel), (_, clear)] = self.more_rows(menu, true);
-            text(dc, cancel, "取消", BLUE, DT_CENTER);
+            text(dc, cancel, "取消", t.blue, DT_CENTER);
             text(dc, clear, "清空", WHITE, DT_CENTER);
         } else {
             let [(_, clear), (_, settings)] = self.more_rows(menu, false);
             text(dc, clear, "清空当前所有记录", 0xc53943, DT_LEFT);
-            text(dc, settings, "设置", INK, DT_LEFT);
+            text(dc, settings, "设置", t.ink, DT_LEFT);
         }
     }
 
@@ -1029,7 +1038,7 @@ impl Paint {
         {
             let pixels =
                 unsafe { std::slice::from_raw_parts_mut(s.bits, (s.width * s.height) as usize) };
-            pixels.fill(PAGE);
+            pixels.fill(tone().page);
             let mut canvas = Canvas {
                 width: s.width,
                 pixels,
@@ -1040,8 +1049,9 @@ impl Paint {
             }
             if let Some(menu) = self.more_menu(view) {
                 let p = |n| self.px(n);
-                canvas.round(menu, p(12), 0xe1e7f0);
-                canvas.round(inset(menu, p(1)), p(11), WHITE);
+                let t = tone();
+                canvas.round(menu, p(14), t.line);
+                canvas.round(inset(menu, p(1)), p(13), t.card);
                 for (hit, row) in self.more_rows(menu, view.more_confirm) {
                     let hovered = view.hover == hit;
                     let color = match (hit, hovered) {
@@ -1049,10 +1059,10 @@ impl Paint {
                         (Hit::ConfirmClear, false) => 0xcd3946,
                         (Hit::CancelClear, true) => 0xe1ecff,
                         (Hit::CancelClear, false) => 0xedf1f7,
-                        (_, true) => 0xeef3fb,
-                        _ => WHITE,
+                        (_, true) => t.hover,
+                        _ => t.card,
                     };
-                    if color != WHITE {
+                    if color != t.card {
                         canvas.round(row, p(8), color);
                     }
                 }
@@ -1776,6 +1786,6 @@ mod tests {
         let empty = panel.sample(&View::default());
         assert!(empty.pixels[98 * 440 * 4..190 * 440 * 4]
             .chunks_exact(4)
-            .all(|pixel| pixel == (PAGE | 0xff000000).to_le_bytes()));
+            .all(|pixel| pixel == (opaste::LIGHT.page | 0xff000000).to_le_bytes()));
     }
 }

@@ -33,6 +33,7 @@ const STYLE: u32 = WS_POPUP | WS_CLIPCHILDREN;
 const EX_STYLE: u32 = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 const RESAMPLE: usize = 1;
 const DETECT: usize = 2;
+const ZOOM_BADGE: usize = 3;
 
 #[cfg(test)]
 #[path = "pin/tests.rs"]
@@ -44,6 +45,7 @@ struct Pin {
     content: Content,
     zoom: Cell<f64>,
     opacity: Cell<i32>,
+    zoom_until: Cell<Option<std::time::Instant>>,
     selecting: Cell<bool>,
     closed: Cell<bool>,
 }
@@ -142,6 +144,7 @@ fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc
         content,
         zoom: Cell::new(1.0),
         opacity: Cell::new(100),
+        zoom_until: Cell::new(None),
         selecting: Cell::new(false),
         closed: Cell::new(false),
     });
@@ -591,13 +594,83 @@ unsafe fn paint(hwnd: HWND, pin: &Pin) {
     GetClientRect(hwnd, &mut area);
     if !dc.is_null() && area.right > 0 && area.bottom > 0 {
         match &pin.content {
-            Content::Picture(picture) => paint_picture(dc, area, picture),
+            Content::Picture(picture) => {
+                paint_picture(dc, area, picture);
+                paint_zoom(dc, area, pin);
+            }
             Content::Note(_) => {
                 FillRect(dc, &area, GetSysColorBrush(COLOR_WINDOW));
             }
         }
     }
     EndPaint(hwnd, &ps);
+}
+
+fn show_zoom(hwnd: HWND, pin: &Pin) {
+    pin.zoom_until
+        .set(Some(std::time::Instant::now() + std::time::Duration::from_millis(900)));
+    unsafe {
+        SetTimer(hwnd, ZOOM_BADGE, 900, None);
+        InvalidateRect(hwnd, null(), 0);
+    }
+}
+
+unsafe fn paint_zoom(dc: HDC, area: RECT, pin: &Pin) {
+    let Some(until) = pin.zoom_until.get() else {
+        return;
+    };
+    if std::time::Instant::now() >= until {
+        return;
+    }
+    let label = format!("{}%", (pin.zoom.get() * 100.0).round() as i32);
+    let wide = opaste::wide(&label);
+    let saved = SaveDC(dc);
+    let font = CreateFontW(
+        -16,
+        0,
+        0,
+        0,
+        500,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        opaste::wide("Microsoft YaHei UI").as_ptr(),
+    );
+    if !font.is_null() {
+        SelectObject(dc, font);
+    }
+    let width = 72;
+    let height = 28;
+    let left = (area.right - width) / 2;
+    let top = 12.min((area.bottom - height).max(0));
+    let mut badge = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SetDCBrushColor(dc, 0x30241c);
+    RoundRect(dc, badge.left, badge.top, badge.right, badge.bottom, 14, 14);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, 0xffffff);
+    DrawTextW(
+        dc,
+        wide.as_ptr(),
+        -1,
+        &mut badge,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    RestoreDC(dc, saved);
+    if !font.is_null() {
+        DeleteObject(font);
+    }
 }
 
 fn glow_edge(pin: &Pin) -> u8 {
@@ -726,6 +799,7 @@ unsafe fn menu(hwnd: HWND, pin: &Rc<Pin>) {
                 _ => 1.0,
             };
             pin.zoom.set(zoom);
+            show_zoom(hwnd, pin);
             layout(hwnd, pin, None, false);
         }
         4 => opacity(hwnd, pin, pin.opacity.get() - 10),
@@ -870,6 +944,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 scroll(&pin, -(steps * 3.0).round() as i32);
             } else {
                 pin.zoom.set(pin.zoom.get() * 1.2f64.powf(steps));
+                show_zoom(hwnd, &pin);
                 layout(hwnd, &pin, None, false);
                 UpdateWindow(hwnd);
             }
@@ -891,6 +966,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 VK_E if !ctrl => toggle_selection(&pin),
                 VK_0 | VK_NUMPAD0 => {
                     pin.zoom.set(1.0);
+                    show_zoom(hwnd, &pin);
                     layout(hwnd, &pin, None, false);
                     opacity(hwnd, &pin, 100);
                 }
@@ -910,6 +986,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     pin.detect(Intent::Detect);
                 }
             }
+        }
+        WM_TIMER if wp == ZOOM_BADGE => {
+            KillTimer(hwnd, ZOOM_BADGE);
+            pin.zoom_until.set(None);
+            InvalidateRect(hwnd, null(), 0);
         }
         WM_TIMER if wp == RESAMPLE => {
             if let Content::Picture(picture) = &pin.content {

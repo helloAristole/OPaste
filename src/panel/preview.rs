@@ -8,8 +8,6 @@ use std::sync::Arc;
 pub(super) struct Preview {
     pub(super) hwnd: HWND,
     pub(super) id: i64,
-    bounds: Cell<RECT>,
-    card: RECT,
     pending_ocr: Option<Arc<Bitmap>>,
     state: Rc<State>,
 }
@@ -29,10 +27,90 @@ struct State {
     text: RefCell<Option<Selection>>,
     status: Cell<&'static str>,
     dragging: Cell<bool>,
+    moving: Cell<bool>,
+    /// 按下时，鼠标相对窗口左上角的偏移。
+    grab: Cell<(i32, i32)>,
+    card: RECT,
+    hover: Cell<RECT>,
     pending_drag: Cell<Option<(POINT, POINT)>>,
 }
 
 impl State {
+    fn should_move(&self, point: POINT) -> bool {
+        if unsafe { GetKeyState(VK_MENU as i32) < 0 } {
+            return true;
+        }
+        let area = self.area.get();
+        let on_image = point.x >= area.left
+            && point.y >= area.top
+            && point.x < area.right
+            && point.y < area.bottom;
+        if !on_image {
+            return true;
+        }
+        // 识别还没返回时，图片上的拖动仍留给选字。空白处和边距用来移动窗口。
+        self.text
+            .borrow()
+            .as_ref()
+            .is_some_and(|text| !text.hit(point, area))
+    }
+
+    fn begin_move(&self) {
+        unsafe {
+            let mut cursor = POINT::default();
+            let mut window = RECT::default();
+            if GetCursorPos(&mut cursor) == 0 || GetWindowRect(self.hwnd, &mut window) == 0 {
+                return;
+            }
+            self.grab.set((cursor.x - window.left, cursor.y - window.top));
+            self.moving.set(true);
+            SetCapture(self.hwnd);
+        }
+    }
+
+    fn move_to_cursor(&self) {
+        unsafe {
+            let mut cursor = POINT::default();
+            let mut window = RECT::default();
+            if GetCursorPos(&mut cursor) == 0 || GetWindowRect(self.hwnd, &mut window) == 0 {
+                return;
+            }
+            let grab = self.grab.get();
+            let width = window.right - window.left;
+            let height = window.bottom - window.top;
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let mut x = cursor.x - grab.0;
+            let mut y = cursor.y - grab.1;
+            if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+            {
+                let work = info.rcWork;
+                x = x.clamp(work.left - width + 48, (work.right - 48).max(work.left));
+                y = y.clamp(work.top, (work.bottom - 48).max(work.top));
+            }
+            SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            self.hover.set(hover_area(
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + width,
+                    bottom: y + height,
+                },
+                self.card,
+            ));
+        }
+    }
+
     fn begin(&self, point: POINT) -> bool {
         if let Some(text) = self.text.borrow_mut().as_mut() {
             return text.begin(point, self.area.get());
@@ -362,8 +440,9 @@ impl Preview {
     }
 
     pub(super) fn contains(&self, point: POINT) -> bool {
-        let r = self.bounds.get();
+        let r = self.state.hover.get();
         self.state.dragging.get()
+            || self.state.moving.get()
             || (point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom)
     }
 
@@ -381,7 +460,7 @@ impl Preview {
 
     pub(super) fn zoom(&self, delta: i16, screen: POINT) {
         if let Some(window) = self.state.zoom(delta, screen) {
-            self.bounds.set(hover_area(window, self.card));
+            self.state.hover.set(hover_area(window, self.state.card));
         }
     }
 
@@ -460,6 +539,10 @@ impl Preview {
                 text: RefCell::new(None),
                 status: Cell::new("正在本机识别文字…"),
                 dragging: Cell::new(false),
+                moving: Cell::new(false),
+                grab: Cell::new((0, 0)),
+                card,
+                hover: Cell::new(hover_area(r, card)),
                 pending_drag: Cell::new(None),
             });
             // Preview 在销毁窗口后才释放状态，窗口过程只借用稳定的堆地址。
@@ -467,8 +550,6 @@ impl Preview {
             let preview = Self {
                 hwnd,
                 id,
-                bounds: Cell::new(hover_area(r, card)),
-                card,
                 pending_ocr: Some(Arc::clone(&state.image)),
                 state,
             };
@@ -493,23 +574,39 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let mut cursor = POINT::default();
             GetCursorPos(&mut cursor);
             ScreenToClient(hwnd, &mut cursor);
-            let on_text = state
+            let cursor_id = if state.should_move(cursor) {
+                IDC_SIZEALL
+            } else if state
                 .text
                 .borrow()
                 .as_ref()
-                .is_some_and(|text| text.hit(cursor, state.area.get()));
-            SetCursor(LoadCursorW(
-                null_mut(),
-                if on_text { IDC_IBEAM } else { IDC_ARROW },
-            ));
+                .is_some_and(|text| text.hit(cursor, state.area.get()))
+            {
+                IDC_IBEAM
+            } else {
+                IDC_ARROW
+            };
+            SetCursor(LoadCursorW(null_mut(), cursor_id));
             1
         }
         WM_LBUTTONDOWN => {
-            if state.begin(point) {
+            if state.should_move(point) {
+                state.begin_move();
+            } else if state.begin(point) {
                 state.dragging.set(true);
                 SetCapture(hwnd);
             }
             InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP if state.moving.get() => {
+            state.move_to_cursor();
+            if msg == WM_LBUTTONUP {
+                state.moving.set(false);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
             0
         }
         WM_MOUSEMOVE | WM_LBUTTONUP if state.dragging.get() => {
@@ -525,6 +622,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CAPTURECHANGED => {
             state.dragging.set(false);
+            state.moving.set(false);
             0
         }
         WM_MOUSEWHEEL => {
@@ -594,6 +692,10 @@ mod tests {
             text: RefCell::new(None),
             status: Cell::new("正在本机识别文字…"),
             dragging: Cell::new(false),
+            moving: Cell::new(false),
+            grab: Cell::new((0, 0)),
+            card: RECT::default(),
+            hover: Cell::new(RECT::default()),
             pending_drag: Cell::new(None),
         })
     }
@@ -604,8 +706,6 @@ mod tests {
         let mut preview = Preview {
             hwnd: null_mut(),
             id: 1,
-            bounds: Cell::new(RECT::default()),
-            card: RECT::default(),
             pending_ocr: Some(Arc::clone(&state.image)),
             state,
         };

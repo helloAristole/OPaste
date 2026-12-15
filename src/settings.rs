@@ -17,6 +17,7 @@ pub struct Settings {
     pub show_lens: bool,
     pub windows_only: bool,
     pub pin_ocr: bool,
+    pub dark_mode: bool,
 }
 
 impl Default for Settings {
@@ -28,6 +29,7 @@ impl Default for Settings {
             show_lens: true,
             windows_only: false,
             pin_ocr: true,
+            dark_mode: false,
         }
     }
 }
@@ -45,6 +47,7 @@ impl Settings {
             ("show_lens", self.show_lens.to_string()),
             ("windows_only", self.windows_only.to_string()),
             ("pin_ocr", self.pin_ocr.to_string()),
+            ("dark_mode", self.dark_mode.to_string()),
         ];
         for (name, key) in KEY_NAMES.into_iter().zip(self.keys) {
             values.push((name, char::from(key).to_string()));
@@ -158,7 +161,7 @@ pub fn load(dir: &Path) -> Result<Settings, String> {
             let template = Settings::default().render(
                 "# OPaste 设置（UTF-8），保留天数、每类条数、总容量（MiB）设为 0 表示不限。\n\
                  # 快捷键：Alt + 单个英文字母，不可重复。排除程序只填 .exe 文件名，用英文逗号分隔。\n\
-                 # 截图放大镜、仅定位窗口、贴图自动识别：true 开启，false 关闭。\n"
+                 # 截图放大镜、仅定位窗口、贴图自动识别、黑夜模式：true 开启，false 关闭。\n"
             );
             fs::File::create_new(&path)
                 .and_then(|mut file| file.write_all(template.as_bytes()))
@@ -209,6 +212,7 @@ fn parse(contents: &[u8]) -> Result<Settings, String> {
             "show_lens" => config.show_lens = flag()?,
             "windows_only" => config.windows_only = flag()?,
             "pin_ocr" => config.pin_ocr = flag()?,
+            "dark_mode" => config.dark_mode = flag()?,
             "text_days" => limits.text_days = count()?,
             "image_days" => limits.image_days = count()?,
             "file_days" => limits.file_days = count()?,

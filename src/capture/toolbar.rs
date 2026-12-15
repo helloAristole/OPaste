@@ -67,11 +67,33 @@ const MOSAIC: &[(&str, Action)] = &[
 ];
 
 const WHITE: u32 = 0xffffff;
-const INK: u32 = 0x44352a;
-const BLUE: u32 = 0xef7415;
-const TINT: u32 = 0xfff0de;
-const BORDER: u32 = 0xe3dbd4;
-const CYAN: u32 = 0xeda300;
+
+fn colors() -> opaste::Palette {
+    #[cfg(test)]
+    {
+        opaste::LIGHT
+    }
+    #[cfg(not(test))]
+    {
+        opaste::palette()
+    }
+}
+
+fn ink() -> u32 {
+    opaste::colorref(colors().ink)
+}
+
+fn accent() -> u32 {
+    opaste::colorref(colors().blue)
+}
+
+fn tint() -> u32 {
+    opaste::colorref(colors().wash)
+}
+
+fn border() -> u32 {
+    opaste::colorref(colors().line)
+}
 
 fn rect(a: Area) -> RECT {
     RECT {
@@ -450,7 +472,7 @@ impl Toolbar {
         x = x.clamp(screen.left, (screen.right - width).max(screen.left));
         y = y.clamp(screen.top, (screen.bottom - height).max(screen.top));
         let area = Area::new(x, y, x + width, y + height);
-        rounded(dc, area, height / 3, INK);
+        rounded(dc, area, height / 3, ink());
         let mut text_box = rect(area);
         if notice.ok {
             let chip = Area::new(
@@ -482,7 +504,7 @@ impl Toolbar {
         let screen = editor.screen;
         // 边框画在选区外侧，导出的像素不含这圈线。两像素以上才看得清。
         let thickness = self.px(2).clamp(2, 4);
-        SetDCBrushColor(dc, CYAN);
+        SetDCBrushColor(dc, accent());
         let brush = GetStockObject(DC_BRUSH);
         for i in 1..=thickness {
             let border = Area::new(
@@ -508,7 +530,7 @@ impl Toolbar {
                         continue;
                     }
                     let dot = Area::new(x - radius, y - radius, x + radius + 1, y + radius + 1);
-                    rounded(dc, dot, radius, CYAN);
+                    rounded(dc, dot, radius, accent());
                     rounded(dc, inset(dot, 1), radius, WHITE);
                 }
             }
@@ -517,14 +539,14 @@ impl Toolbar {
 
     unsafe fn paint_panel(&self, dc: HDC, editor: &Editor, panel: Panel) {
         let pad = panel.pad;
-        rounded(dc, panel.area, pad * 4, BORDER);
+        rounded(dc, panel.area, pad * 4, border());
         rounded(dc, inset(panel.area, 1), pad * 4 - 2, WHITE);
         for (index, &(_, action)) in panel.items.iter().enumerate() {
             let button = panel.button(index);
             if index != panel.wrap && panel.dividers.contains(&index) {
                 let x = button.left - pad;
                 let line = Area::new(x, button.top + 2 * pad, x + 1, button.bottom - 2 * pad);
-                SetDCBrushColor(dc, BORDER);
+                SetDCBrushColor(dc, border());
                 FillRect(dc, &rect(line), GetStockObject(DC_BRUSH));
             }
             let active = action == Action::Tool(editor.tool)
@@ -534,7 +556,7 @@ impl Toolbar {
                 || matches!(action, Action::MosaicBrush(brush) if brush == editor.mosaic_brush);
             let highlight = active || (!editor.dragging() && button.contains(editor.cursor));
             if highlight {
-                rounded(dc, inset(button, 1), pad * 3, TINT);
+                rounded(dc, inset(button, 1), pad * 3, tint());
             }
             let c = center(button);
             match action {
@@ -551,12 +573,12 @@ impl Toolbar {
                         radius,
                         radius - ring,
                         color,
-                        if active { BLUE } else { BORDER },
+                        if active { accent() } else { border() },
                     );
                 }
                 Action::Weight(weight) => {
                     let r = ((weight + 1) * panel.cell / 24).max(1);
-                    SetDCBrushColor(dc, if highlight { BLUE } else { INK });
+                    SetDCBrushColor(dc, if highlight { accent() } else { ink() });
                     Ellipse(dc, c.x - r, c.y - r, c.x + r + 1, c.y + r + 1);
                 }
                 Action::MosaicBlock(size) => {
@@ -566,11 +588,11 @@ impl Toolbar {
                         _ => panel.cell / 4,
                     }
                     .max(2);
-                    SetDCBrushColor(dc, if highlight { BLUE } else { INK });
+                    SetDCBrushColor(dc, if highlight { accent() } else { ink() });
                     Ellipse(dc, c.x - r, c.y - r, c.x + r + 1, c.y + r + 1);
                 }
                 Action::MosaicBrush(brush) => {
-                    SetDCPenColor(dc, if highlight { BLUE } else { INK });
+                    SetDCPenColor(dc, if highlight { accent() } else { ink() });
                     SelectObject(dc, GetStockObject(DC_PEN));
                     SelectObject(dc, GetStockObject(NULL_BRUSH));
                     let s = panel.cell / 3;
@@ -717,7 +739,7 @@ unsafe fn paint_readout(dc: HDC, area: Area, text: &str) {
         right: area.left + 1,
         bottom: area.bottom - inset,
     };
-    SetDCBrushColor(dc, BORDER);
+    SetDCBrushColor(dc, border());
     FillRect(dc, &divider, GetStockObject(DC_BRUSH));
     let mut text_box = RECT {
         left: area.left + 8,
@@ -725,7 +747,7 @@ unsafe fn paint_readout(dc: HDC, area: Area, text: &str) {
         right: area.right - 2,
         bottom: area.bottom,
     };
-    SetTextColor(dc, INK);
+    SetTextColor(dc, ink());
     DrawTextW(
         dc,
         wide(text).as_ptr(),
@@ -736,7 +758,7 @@ unsafe fn paint_readout(dc: HDC, area: Area, text: &str) {
 }
 
 unsafe fn badge(dc: HDC, area: Area, text: &str) {
-    rounded(dc, area, area.height() / 3, INK);
+    rounded(dc, area, area.height() / 3, ink());
     let mut rect = rect(area);
     SetTextColor(dc, WHITE);
     DrawTextW(
@@ -1001,7 +1023,7 @@ mod tests {
             .enumerate()
             .filter(|(i, pixel)| {
                 let p = Point::new((i % 800) as i32, (i / 800) as i32);
-                !main.contains(p) && pixel[..3] == INK.to_be_bytes()[1..]
+                !main.contains(p) && pixel[..3] == ink().to_be_bytes()[1..]
             })
             .count();
         assert_eq!(badge_pixels, 0);
