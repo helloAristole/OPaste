@@ -99,6 +99,39 @@ pub fn save_arrow_size(dir: &Path, size: i32) -> Result<(), String> {
     save_file(&dir.join("arrow-size.txt"), &size.to_string())
 }
 
+pub fn load_line_size(dir: &Path) -> i32 {
+    fs::read_to_string(dir.join("line-size.txt"))
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|size| (1..=50).contains(size))
+        .unwrap_or(3)
+}
+
+pub fn save_line_size(dir: &Path, size: i32) -> Result<(), String> {
+    if !(1..=50).contains(&size) {
+        return Err("线宽应为 1 至 50 像素".into());
+    }
+    save_file(&dir.join("line-size.txt"), &size.to_string())
+}
+
+/// 与文字工具的中号一致：14 + 3 × 2。
+pub const DEFAULT_TEXT_SIZE: i32 = 20;
+
+pub fn load_text_size(dir: &Path) -> i32 {
+    fs::read_to_string(dir.join("text-size.txt"))
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .filter(|size| (1..=400).contains(size))
+        .unwrap_or(DEFAULT_TEXT_SIZE)
+}
+
+pub fn save_text_size(dir: &Path, size: i32) -> Result<(), String> {
+    if !(1..=400).contains(&size) {
+        return Err("字号应为 1 至 400 像素".into());
+    }
+    save_file(&dir.join("text-size.txt"), &size.to_string())
+}
+
 // 写完并同步临时文件再替换，磁盘满或写入中断时不截断原配置。
 fn save_file(path: &Path, output: &str) -> Result<(), String> {
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));

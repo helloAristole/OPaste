@@ -18,6 +18,12 @@ pub(super) enum Hit {
     Favorite(usize),
     Pin(usize),
     Delete(usize),
+    CancelDelete,
+    ConfirmDelete,
+    ClearRecords,
+    ConfirmClear,
+    CancelClear,
+    MenuSettings,
     Help,
     Prev,
     Next,
@@ -43,6 +49,10 @@ pub(crate) struct View {
     pub first: usize,
     pub selected: usize,
     pub(super) hover: Hit,
+    pub(super) deleting: Option<i64>,
+    pub(super) delete_focused: bool,
+    pub(super) more_open: bool,
+    pub(super) more_confirm: bool,
     pub filter: Filter,
     pub groups: Vec<Group>,
     pub collecting: Option<String>,
@@ -88,6 +98,10 @@ impl View {
         self.first = 0;
         self.selected = 0;
         self.hover = Hit::Nothing;
+        self.deleting = None;
+        self.delete_focused = false;
+        self.more_open = false;
+        self.more_confirm = false;
         self.filter = filter;
         self.query = query.to_owned();
         Ok(())
@@ -159,6 +173,10 @@ impl Default for View {
             first: 0,
             selected: 0,
             hover: Hit::Nothing,
+            deleting: None,
+            delete_focused: false,
+            more_open: false,
+            more_confirm: false,
             filter: Filter::All,
             groups: Vec::new(),
             collecting: None,

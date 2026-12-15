@@ -4,7 +4,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Glow {
     edges: Cell<[HWND; 4]>,
-    rendered: Cell<Option<(Size, i32, i32)>>,
+    rendered: Cell<Option<(Size, i32, i32, u8)>>,
 }
 
 impl Glow {
@@ -38,7 +38,7 @@ impl Glow {
         self.edges.set(edges);
     }
 
-    pub(super) unsafe fn sync(&self, owner: HWND, opacity: i32) {
+    pub(super) unsafe fn sync(&self, owner: HWND, opacity: i32, edge: u8) {
         let edges = self.edges.get();
         if edges[0].is_null() {
             return;
@@ -51,10 +51,10 @@ impl Glow {
             return;
         }
         let dpi = GetDpiForWindow(owner) as i32;
-        let radius = ((12 * dpi + 48) / 96).clamp(8, 64);
+        let radius = ((14 * dpi + 48) / 96).clamp(8, 64);
         let width = area.right - area.left;
         let height = area.bottom - area.top;
-        let key = ((width, height), radius, opacity);
+        let key = ((width, height), radius, opacity, edge);
         let redraw = self.rendered.get() != Some(key);
         let strips = [
             (
@@ -77,6 +77,7 @@ impl Glow {
                     SIZE { cx: w, cy: h },
                     radius,
                     opacity,
+                    edge,
                 )
             {
                 self.rendered.set(None);
@@ -99,23 +100,57 @@ impl Glow {
     }
 }
 
-fn pixel(area: RECT, x: i32, y: i32, radius: i32) -> u32 {
+/// 只看贴图最外一圈的明暗。浅图用淡阴影，深图用很轻的亮边，避免一圈固定的浓色。
+pub(super) fn edge_luminance(width: u32, height: u32, pixels: &[u8]) -> u8 {
+    let width = width as usize;
+    let height = height as usize;
+    if width == 0 || height == 0 || pixels.len() < width * height * 4 {
+        return 128;
+    }
+    let mut sum = 0u64;
+    let mut count = 0u64;
+    let add = |sum: &mut u64, count: &mut u64, offset: usize| {
+        let blue = pixels[offset] as u64;
+        let green = pixels[offset + 1] as u64;
+        let red = pixels[offset + 2] as u64;
+        *sum += red * 30 + green * 59 + blue * 11;
+        *count += 100;
+    };
+    let step = 4.max(width / 256).max(height / 256);
+    for x in (0..width).step_by(step) {
+        add(&mut sum, &mut count, x * 4);
+        add(&mut sum, &mut count, ((height - 1) * width + x) * 4);
+    }
+    for y in (0..height).step_by(step) {
+        add(&mut sum, &mut count, y * width * 4);
+        add(&mut sum, &mut count, (y * width + width - 1) * 4);
+    }
+    if count == 0 {
+        return 128;
+    }
+    (sum / count) as u8
+}
+
+fn pixel(area: RECT, x: i32, y: i32, radius: i32, edge: u8) -> u32 {
     let dx = (area.left - x).max(x - area.right + 1).max(0);
     let dy = (area.top - y).max(y - area.bottom + 1).max(0);
     let distance = ((dx * dx + dy * dy) as f32).sqrt();
     if distance == 0.0 || distance >= radius as f32 {
         return 0;
     }
-    // 紧贴原图的一圈实线保证浅底对比度，外围平滑衰减，四角按径向距离过渡。
-    let line = ((radius + 6) / 12) as f32;
-    let alpha = if distance <= line {
-        240u32
-    } else {
-        let fade = (radius as f32 - distance) / (radius as f32 - line);
-        (135.0 * fade * fade).round() as u32
-    };
-    // 分层窗口使用预乘 BGRA。
-    (alpha << 24) | ((65 * alpha / 255) << 16) | ((145 * alpha / 255) << 8) | alpha
+    // 贴边从轻开始，向外平滑消失，不再画一条近乎不透明的色线。
+    let remain = 1.0 - distance / radius as f32;
+    let falloff = remain * remain * (3.0 - 2.0 * remain);
+    let tone = u32::from(edge);
+    let peak = 32 + tone * 20 / 255;
+    let channel = |ink: u32, paper: u32| paper - (paper - ink) * tone / 255;
+    let alpha = (peak as f32 * falloff).round() as u32;
+    let premul = |value: u32| value * alpha / 255;
+    // 分层窗口使用预乘 BGRA。深色贴图偏白，浅色贴图偏淡墨。
+    (alpha << 24)
+        | (premul(channel(18, 244)) << 16)
+        | (premul(channel(22, 244)) << 8)
+        | premul(channel(28, 244))
 }
 
 unsafe fn render(
@@ -125,6 +160,7 @@ unsafe fn render(
     size: SIZE,
     radius: i32,
     opacity: i32,
+    edge: u8,
 ) -> bool {
     if size.cx <= 0 || size.cy <= 0 {
         return false;
@@ -152,7 +188,7 @@ unsafe fn render(
             std::slice::from_raw_parts_mut(bits.cast::<u32>(), size.cx as usize * size.cy as usize);
         for (y, row) in pixels.chunks_exact_mut(size.cx as usize).enumerate() {
             for (x, value) in row.iter_mut().enumerate() {
-                *value = pixel(area, origin.x + x as i32, origin.y + y as i32, radius);
+                *value = pixel(area, origin.x + x as i32, origin.y + y as i32, radius, edge);
             }
         }
         let blend = BLENDFUNCTION {
@@ -224,7 +260,8 @@ mod tests {
                     POINT { x: -12, y: 0 },
                     SIZE { cx: 12, cy: 80 },
                     12,
-                    70
+                    70,
+                    180
                 ));
                 assert_eq!(IsWindowVisible(edge), 0);
             }
@@ -244,17 +281,26 @@ mod tests {
             bottom: 80,
         };
         for radius in [12, 18, 24] {
-            let sample = |x, y| pixel(area, x, y, radius);
+            let sample = |x, y| pixel(area, x, y, radius, 210);
             assert_eq!(sample(-100, 50), 0);
             assert_eq!(sample(-21, 79), 0);
             let edge = sample(-101, 60);
-            assert_eq!(edge >> 24, 240);
+            let alpha = edge >> 24;
+            assert!((24..80).contains(&alpha), "{alpha}");
             assert_eq!(edge, sample(-20, 60));
             assert_eq!(edge, sample(-50, 49));
             assert_eq!(edge, sample(-50, 80));
             assert!(edge > sample(-104, 60));
             assert!(sample(-104, 60) > sample(-104, 46));
             assert_eq!(sample(-100 - radius, 60), 0);
+            let on_dark = pixel(area, -101, 60, radius, 16);
+            assert!((on_dark & 0xff) > (edge & 0xff));
         }
+    }
+
+    #[test]
+    fn edge_luminance_reads_the_border() {
+        assert!(edge_luminance(2, 2, &[255, 255, 255, 255].repeat(4)) > 200);
+        assert!(edge_luminance(2, 2, &[0, 0, 0, 255].repeat(4)) < 20);
     }
 }

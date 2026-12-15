@@ -52,9 +52,17 @@ impl Editor {
     }
 
     pub fn dragging(&self) -> bool {
-        self.draft.as_ref().is_some_and(|mark| {
-            self.selected.is_none() || mark.tool != Tool::Select || mark.start != mark.end
-        })
+        let Some(mark) = self.draft.as_ref() else {
+            return false;
+        };
+        // 点在已有文字上、还没真正拖走时，下面的颜色和字号要留着。
+        if mark.tool == Tool::Text {
+            return self
+                .moving
+                .as_ref()
+                .is_some_and(|moving| moving.offset.x.abs() > 3 || moving.offset.y.abs() > 3);
+        }
+        self.selected.is_none() || mark.tool != Tool::Select || mark.start != mark.end
     }
 
     pub fn visible_area(&self) -> Option<Area> {

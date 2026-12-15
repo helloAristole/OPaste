@@ -130,49 +130,6 @@ impl Window {
         Ok(Action::Handled)
     }
 
-    pub(super) fn more(&mut self, db: &mut History) -> Result<Action, String> {
-        let menu = Menu::new()?;
-        menu.add(
-            1,
-            "当前记录操作…",
-            if self.view.rows.is_empty() {
-                MF_GRAYED
-            } else {
-                0
-            },
-        );
-        menu.add(
-            2,
-            "清除搜索",
-            if self.view.query.is_empty() {
-                MF_GRAYED
-            } else {
-                0
-            },
-        );
-        menu.add(6, "分组与自动收集…", 0);
-        menu.add(3, "快捷键", 0);
-        menu.add(4, "设置…", 0);
-        menu.add(0, "", MF_SEPARATOR);
-        menu.add(5, "关闭面板", 0);
-        match menu.show(self.hwnd) {
-            1 => return self.row_menu(db),
-            2 => {
-                unsafe {
-                    SetWindowTextW(self.edit, w!(""));
-                    SetFocus(self.edit);
-                }
-                self.search(db)?;
-            }
-            3 => self.help(),
-            4 => return Ok(Action::Settings),
-            5 => return Ok(Action::Close),
-            6 => self.groups(db, false)?,
-            _ => {}
-        }
-        Ok(Action::Handled)
-    }
-
     pub(super) fn help(&self) {
         let keys = "↑ / ↓　选择记录　　PageUp / PageDown　翻页\nEnter / 双击　粘贴　　Shift + Enter　纯文本粘贴\nCtrl + F　搜索内容、来源或备注\nCtrl + 1～5　全部 / 文本 / 图片 / 文件 / 收藏\nShift + F10 / 右键　记录操作\nTab　切换搜索框与卡片\nEsc　依次收起预览、清空搜索、关闭面板\n\n选中卡片后：空格贴图或便签，Ctrl + C 复制，Delete 删除。\n预览大图时：拖选文字，按 Ctrl + C 复制选中部分。\n右上角图钉固定面板，卡片图钉置顶记录。";
         unsafe { MessageBoxW(self.hwnd, wide(keys).as_ptr(), w!("OPaste · 快捷键"), MB_OK) };
@@ -409,6 +366,7 @@ impl Window {
             id.map_or(Filter::All, Filter::Group),
             0,
         )?;
+        super::save_filter(self.view.filter);
         Ok(())
     }
 

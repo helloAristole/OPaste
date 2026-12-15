@@ -99,6 +99,8 @@ pub(crate) struct Frame {
     image: Dib,
     thumbnail: Dib,
     buffer: Dib,
+    /// 冻屏左上角在虚拟桌面上的坐标，放大镜用它显示屏幕坐标。
+    pub origin: Point,
 }
 
 impl Frame {
@@ -125,7 +127,9 @@ impl Frame {
                 return Err("无法捕获当前显示器".into());
             }
         }
-        Self::new(image, weight)
+        let mut frame = Self::new(image, weight)?;
+        frame.origin = origin;
+        Ok(frame)
     }
 
     #[cfg(test)]
@@ -173,11 +177,28 @@ impl Frame {
             image,
             thumbnail,
             buffer,
+            origin: Point::new(0, 0),
         })
     }
 
     pub fn color(&self, point: Point) -> String {
         point.color(self.image.pixels(), self.image.width as usize)
+    }
+
+    pub fn channels(&self, point: Point) -> (u8, u8, u8) {
+        point.channels(self.image.pixels(), self.image.width as usize)
+    }
+
+    pub fn color_ref(&self, point: Point) -> u32 {
+        point.color_ref(self.image.pixels(), self.image.width as usize)
+    }
+
+    pub fn sample_color(&self, point: Point) -> Option<(String, u32)> {
+        if point.x < 0 || point.y < 0 || point.x >= self.image.width || point.y >= self.image.height
+        {
+            return None;
+        }
+        Some((self.color(point), self.color_ref(point)))
     }
 
     /// 只复制选区像素给识别进程，不改冻屏原图。
@@ -221,7 +242,7 @@ impl Frame {
                 area.top,
                 SRCCOPY,
             ) == 0
-                || !marks::draw(dc, area, editor, &self.image)
+                || !marks::draw(&self.buffer, area, editor, &self.image)
                 || GdiFlush() == 0
             {
                 return Err("无法导出截图标注".into());
@@ -260,15 +281,13 @@ impl Frame {
             {
                 return false;
             }
-            if editor.tool != Tool::Picker {
-                let visible = editor.visible_area();
-                if !self.shade(visible) {
+            let visible = editor.visible_area();
+            if !self.shade(visible) {
+                return false;
+            }
+            if let Some(area) = visible {
+                if !marks::draw(&self.buffer, area, editor, &self.image) {
                     return false;
-                }
-                if let Some(area) = visible {
-                    if !marks::draw(dc, area, editor, &self.image) {
-                        return false;
-                    }
                 }
             }
             overlays(dc);
@@ -373,9 +392,8 @@ mod tests {
             editor.apply(Action::Tool(Tool::Picker));
             frame.render_sample(&editor, |dc| {
                 assert_eq!(dc, buffer);
-                assert_eq!(GetPixel(dc, 5, 4), 0xffffff);
-                assert_eq!(GetPixel(dc, 8, 6), 0xffffff);
-                assert_eq!(GetPixel(dc, 0, 0), 0xffffff);
+                assert_eq!(GetPixel(dc, 8, 6), editor.color);
+                assert_ne!(GetPixel(dc, 0, 0), 0xffffff);
             });
         }
     }
@@ -475,6 +493,9 @@ mod tests {
         editor.apply(Action::Tool(Tool::Ellipse));
         editor.begin(Point::new(8, 8));
         editor.end(Point::new(48, 48));
+        // 刚画完的椭圆仍被选中，点一下空白再换色，下一笔才用新颜色。
+        editor.begin(Point::new(70, 8));
+        editor.end(Point::new(70, 8));
         editor.apply(Action::Color(0xff0000));
         editor.apply(Action::Tool(Tool::Number));
         editor.begin(Point::new(78, 25));

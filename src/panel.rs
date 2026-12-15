@@ -43,6 +43,7 @@ pub enum Action {
     Pin(i64),
     Favorite(i64),
     Delete(i64),
+    ConfirmedDelete(i64),
     Stick(i64),
     Copy(i64),
     Ocr(i64),
@@ -118,7 +119,14 @@ impl Window {
             return Err("历史面板已打开".into());
         }
         let mut view = Box::new(View::default());
-        view.load(db, "", Filter::All, 0)?;
+        let mut filter = saved_filter();
+        view.load(db, "", filter, 0)?;
+        if let Filter::Group(id) = filter {
+            if view.group(id).is_none() {
+                filter = Filter::All;
+                view.load(db, "", filter, 0)?;
+            }
+        }
         unsafe {
             let instance = GetModuleHandleW(null());
             let class = WNDCLASSW {
@@ -250,9 +258,52 @@ impl Window {
 
     pub fn refresh(&mut self, db: &History) -> Result<(), String> {
         self.dismiss_preview();
+        let hovered = self.view.hover.row().is_some() || self.view.deleting.is_some();
         self.view.refresh(db, self.visible)?;
+        if hovered {
+            self.restore_hover();
+        }
         self.redraw();
         Ok(())
+    }
+
+    fn restore_hover(&mut self) {
+        let mut point = POINT::default();
+        self.view.hover = Hit::Nothing;
+        if unsafe { GetCursorPos(&mut point) == 0 || ScreenToClient(self.hwnd, &mut point) == 0 } {
+            return;
+        }
+        FRAME.with_borrow(|frame| {
+            if let Some(frame) = frame {
+                frame.restore_hover(&mut self.view, point.x, point.y);
+            }
+        });
+    }
+
+    pub fn request_delete(&mut self, id: i64) {
+        if self.view.rows.get(self.view.selected).map(|row| row.id) != Some(id) {
+            return;
+        }
+        self.dismiss_preview();
+        self.pending = None;
+        self.last_click = None;
+        self.view.deleting = Some(id);
+        self.view.delete_focused = false;
+        self.view.hover = Hit::Nothing;
+        unsafe { SetFocus(self.hwnd) };
+        self.redraw();
+    }
+
+    fn finish_delete(&mut self, confirmed: bool) -> Action {
+        let id = self.view.deleting.take();
+        self.view.delete_focused = false;
+        self.restore_hover();
+        self.redraw();
+        let selected = self.view.rows.get(self.view.selected).map(|row| row.id);
+        match id {
+            Some(id) if confirmed && selected == Some(id) => Action::ConfirmedDelete(id),
+            _ => Action::Handled,
+        }
     }
 
     pub fn set_recording(&mut self, enabled: bool) {
@@ -262,9 +313,45 @@ impl Window {
         }
     }
 
+    pub fn current_filter(&self) -> Filter {
+        self.view.filter
+    }
+
     pub fn pinned(&self) -> bool {
         // 输入期间临时保留面板，不改变用户的固定开关。
         self.view.pinned || self.prompt.is_some()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn simulate_delete(&mut self, db: &mut History, id: i64) {
+        let key = |code: u16| MSG {
+            hwnd: self.hwnd,
+            message: WM_KEYDOWN,
+            wParam: code as usize,
+            ..MSG::default()
+        };
+        let enter = key(VK_RETURN);
+        let tab = key(VK_TAB);
+        let escape = key(VK_ESCAPE);
+        self.request_delete(id);
+        assert_eq!(self.handle(&enter, db).unwrap(), Action::Handled);
+        assert_eq!(self.view.deleting, None);
+        self.request_delete(id);
+        self.handle(&tab, db).unwrap();
+        assert_eq!(self.handle(&escape, db).unwrap(), Action::Handled);
+        assert_eq!(self.view.deleting, None);
+        self.request_delete(id);
+        self.handle(&tab, db).unwrap();
+        assert_eq!(
+            self.handle(&enter, db).unwrap(),
+            Action::ConfirmedDelete(id)
+        );
+        self.request_delete(id);
+        db.save(&opaste::Clip::Text("新记录".into())).unwrap();
+        self.refresh(db).unwrap();
+        assert_eq!(self.view.deleting, None);
+        assert_eq!(self.finish_delete(true), Action::Handled);
     }
 
     #[cfg(test)]
@@ -461,7 +548,9 @@ impl Window {
         Ok(())
     }
 
-    pub(crate) fn preview_request(&mut self) -> Option<(PreviewTarget, opaste::Bitmap)> {
+    pub(crate) fn preview_request(
+        &mut self,
+    ) -> Option<(PreviewTarget, std::sync::Arc<opaste::Bitmap>)> {
         self.preview.as_mut()?.request()
     }
 
@@ -486,6 +575,47 @@ impl Window {
 
     pub fn handle(&mut self, msg: &MSG, db: &mut History) -> Result<Action, String> {
         self.visible = SHOWN.get();
+        if self.view.deleting.is_some() {
+            match msg.message {
+                WM_MOUSEMOVE if msg.hwnd == self.hwnd => {
+                    let hit = self.hit(msg.lParam);
+                    if matches!(hit, Hit::CancelDelete | Hit::ConfirmDelete) {
+                        self.hover(hit);
+                    } else {
+                        self.hover(Hit::Nothing);
+                    }
+                    return Ok(Action::Handled);
+                }
+                WM_LBUTTONDOWN => {
+                    let confirmed = msg.hwnd == self.hwnd
+                        && self.hit(msg.lParam) == Hit::ConfirmDelete
+                        && unsafe { GetForegroundWindow() == self.hwnd };
+                    return Ok(self.finish_delete(confirmed));
+                }
+                WM_KEYDOWN if msg.hwnd == self.hwnd => {
+                    match msg.wParam as u16 {
+                        VK_ESCAPE => return Ok(self.finish_delete(false)),
+                        VK_TAB | VK_LEFT | VK_RIGHT => {
+                            self.view.hover = Hit::Nothing;
+                            self.view.delete_focused = !self.view.delete_focused;
+                            self.redraw();
+                        }
+                        VK_RETURN | VK_SPACE if msg.lParam & (1 << 30) == 0 => {
+                            return Ok(self.finish_delete(self.view.delete_focused));
+                        }
+                        _ => {}
+                    }
+                    return Ok(Action::Handled);
+                }
+                WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_LBUTTONDBLCLK => {
+                    return Ok(self.finish_delete(false));
+                }
+                ACTIVATION | RESCALE => {
+                    self.finish_delete(false);
+                }
+                _ => {}
+            }
+        }
         if let Some(dialog) = &self.prompt {
             if dialog.owns(msg.hwnd) {
                 if msg.hwnd == dialog.hwnd && msg.message == prompt::RESULT {
@@ -525,10 +655,20 @@ impl Window {
                 }
             }
         }
+        let zoom_preview = msg.message == WM_MOUSEWHEEL && {
+            let screen = POINT {
+                x: msg.lParam as i16 as i32,
+                y: (msg.lParam >> 16) as i16 as i32,
+            };
+            self.preview
+                .as_ref()
+                .is_some_and(|preview| preview.covers(screen))
+        };
         if matches!(
             msg.message,
             WM_KEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MOUSEWHEEL | ACTIVATION | RESCALE
-        ) {
+        ) && !zoom_preview
+        {
             let close_preview = msg.message == WM_KEYDOWN
                 && msg.wParam == VK_ESCAPE as usize
                 && self.preview.is_some();
@@ -536,6 +676,16 @@ impl Window {
             if close_preview {
                 return Ok(Action::Handled);
             }
+        }
+        if zoom_preview {
+            let screen = POINT {
+                x: msg.lParam as i16 as i32,
+                y: (msg.lParam >> 16) as i16 as i32,
+            };
+            if let Some(preview) = &self.preview {
+                preview.zoom((msg.wParam >> 16) as i16, screen);
+            }
+            return Ok(Action::Handled);
         }
         if let Some(target) = CLICK_TARGET.take() {
             if !self
@@ -611,8 +761,10 @@ impl Window {
                     }
                 }
                 if let Some(i) = hit.row() {
-                    self.view.selected = i;
-                    self.redraw();
+                    if self.view.selected != i {
+                        self.view.selected = i;
+                        self.redraw();
+                    }
                     if msg.message == WM_RBUTTONDOWN {
                         return self.row_menu(db);
                     }
@@ -626,6 +778,19 @@ impl Window {
                     self.last_click = (hit == Hit::Row(i)).then_some(id);
                 }
                 if msg.message == WM_LBUTTONDOWN {
+                    if self.view.more_open
+                        && !matches!(
+                            hit,
+                            Hit::More
+                                | Hit::ClearRecords
+                                | Hit::ConfirmClear
+                                | Hit::CancelClear
+                                | Hit::MenuSettings
+                        )
+                    {
+                        self.view.more_open = false;
+                        self.view.more_confirm = false;
+                    }
                     if self.view.hover != hit {
                         self.dismiss_preview();
                     }
@@ -659,6 +824,11 @@ impl Window {
         }
         let list = msg.hwnd == self.hwnd;
         match key {
+            VK_ESCAPE if self.view.more_open => {
+                self.view.more_open = false;
+                self.view.more_confirm = false;
+                self.redraw();
+            }
             VK_ESCAPE if unsafe { GetWindowTextLengthW(self.edit) } > 0 => {
                 unsafe {
                     SetWindowTextW(self.edit, w!(""));
@@ -755,6 +925,7 @@ impl Window {
             }
             Hit::Filter(filter) => {
                 self.view.load(db, &self.view.query.clone(), filter, 0)?;
+                save_filter(self.view.filter);
                 unsafe { SetFocus(self.edit) };
             }
             Hit::Prev | Hit::Next => {
@@ -773,8 +944,27 @@ impl Window {
             Hit::Favorite(_) => return Ok(self.action(FAVORITE)),
             Hit::Pin(_) => return Ok(self.action(PIN)),
             Hit::Delete(_) => return Ok(self.action(DELETE)),
+            Hit::CancelDelete | Hit::ConfirmDelete => return Ok(Action::Handled),
             Hit::AddGroup => self.new_group(false)?,
-            Hit::More => return self.more(db),
+            Hit::More => {
+                self.view.more_open = !self.view.more_open;
+                self.view.more_confirm = false;
+            }
+            Hit::ClearRecords => self.view.more_confirm = true,
+            Hit::CancelClear => self.view.more_confirm = false,
+            Hit::ConfirmClear => {
+                db.clear_filter(self.view.filter)?;
+                self.view.more_open = false;
+                self.view.more_confirm = false;
+                self.refresh(db)?;
+                return Ok(Action::Handled);
+            }
+            Hit::MenuSettings => {
+                self.view.more_open = false;
+                self.view.more_confirm = false;
+                self.redraw();
+                return Ok(Action::Settings);
+            }
             Hit::Help => self.help(),
             Hit::Nothing => {}
         }
@@ -787,6 +977,54 @@ pub(super) fn minimum_size(dpi: i32) -> (i32, i32) {
     let dpi = dpi.max(1);
     // 与绘制时的下限一致：放得下搜索、分类、一行记录和底栏。
     (MIN_WIDTH * dpi / 96, 360 * dpi / 96)
+}
+
+fn filter_file() -> Option<std::path::PathBuf> {
+    SIZE_FILE.with_borrow(|file| {
+        file.as_ref()
+            .map(|path| path.with_file_name("panel-filter.txt"))
+    })
+}
+
+fn saved_filter() -> Filter {
+    let Some(path) = filter_file() else {
+        return Filter::All;
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| parse_filter(text.trim()))
+        .unwrap_or(Filter::All)
+}
+
+pub(super) fn save_filter(filter: Filter) {
+    let Some(path) = filter_file() else {
+        return;
+    };
+    let text = match filter {
+        Filter::All => "all".to_owned(),
+        Filter::Text => "text".to_owned(),
+        Filter::Images => "images".to_owned(),
+        Filter::Files => "files".to_owned(),
+        Filter::Favorites => "favorites".to_owned(),
+        Filter::Group(id) => format!("group {id}"),
+    };
+    if let Err(error) = std::fs::write(path, format!("{text}\n")) {
+        eprintln!("保存历史面板分类失败：{error}");
+    }
+}
+
+fn parse_filter(text: &str) -> Filter {
+    match text {
+        "text" => Filter::Text,
+        "images" => Filter::Images,
+        "files" => Filter::Files,
+        "favorites" => Filter::Favorites,
+        _ => text
+            .strip_prefix("group ")
+            .and_then(|id| id.parse().ok())
+            .map(Filter::Group)
+            .unwrap_or(Filter::All),
+    }
 }
 
 pub(crate) fn load_panel_size(dir: &Path) {

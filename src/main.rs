@@ -175,6 +175,8 @@ struct App {
     watch: Watch,
     config: settings::Settings,
     arrow_size: i32,
+    text_size: i32,
+    line_size: i32,
     dir: PathBuf,
     recognition: Option<PendingOcr>,
     thumbnails: Option<Receiver<(i64, Bitmap)>>,
@@ -195,6 +197,8 @@ impl App {
             writer,
             config,
             arrow_size: settings::load_arrow_size(dir),
+            text_size: settings::load_text_size(dir),
+            line_size: settings::load_line_size(dir),
             dir: dir.to_owned(),
             watch: Watch::new(false, 0),
             recognition: None,
@@ -231,7 +235,7 @@ impl App {
         let Some((target, image)) = request else {
             return;
         };
-        let result = Recognition::start_layout(image.into()).and_then(|job| {
+        let result = Recognition::start_layout(image).and_then(|job| {
             self.timer(OCR, 100)?;
             Ok(job)
         });
@@ -355,17 +359,31 @@ impl App {
     }
 
     fn capture(&mut self) -> Result<Option<capture::Output>, String> {
-        let previous = self.arrow_size;
+        let previous_arrow = self.arrow_size;
+        let previous_text = self.text_size;
+        let previous_line = self.line_size;
         let result = capture::run(capture::Options {
             windows_only: self.config.windows_only,
             show_lens: self.config.show_lens,
             arrow_size: &mut self.arrow_size,
+            text_size: &mut self.text_size,
+            line_size: &mut self.line_size,
         });
         // 滚轮连续调节只写一次，偏好保存失败也不能丢弃截图。
-        if self.arrow_size != previous {
+        if self.arrow_size != previous_arrow {
             if let Err(error) = settings::save_arrow_size(&self.dir, self.arrow_size) {
                 self.tray
                     .notify(&format!("箭头粗细仅在本次运行有效：{error}"));
+            }
+        }
+        if self.text_size != previous_text {
+            if let Err(error) = settings::save_text_size(&self.dir, self.text_size) {
+                self.tray.notify(&format!("字号仅在本次运行有效：{error}"));
+            }
+        }
+        if self.line_size != previous_line {
+            if let Err(error) = settings::save_line_size(&self.dir, self.line_size) {
+                self.tray.notify(&format!("线宽仅在本次运行有效：{error}"));
             }
         }
         result
@@ -586,15 +604,19 @@ impl App {
                 }
             }
             Action::Settings => self.command(tray::SETTINGS, target)?,
-            Action::Pin(id) | Action::Favorite(id) => {
-                self.history.toggle(id, matches!(action, Action::Pin(_)))?;
+            Action::Pin(id) => {
+                let scope = window.current_filter();
+                self.history.toggle_scoped(id, true, scope)?;
                 self.refresh_panel()?;
             }
-            Action::Delete(id) => {
-                if window.confirm("确定删除这条历史？不会删除原文件。") {
-                    self.history.delete(id)?;
-                    self.refresh_panel()?;
-                }
+            Action::Favorite(id) => {
+                self.history.toggle(id, false)?;
+                self.refresh_panel()?;
+            }
+            Action::Delete(id) => window.request_delete(id),
+            Action::ConfirmedDelete(id) => {
+                self.history.delete(id)?;
+                self.refresh_panel()?;
             }
             _ => {
                 if !pinned {

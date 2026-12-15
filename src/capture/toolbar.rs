@@ -16,14 +16,17 @@ const BUTTONS: &[(&str, Action)] = &[
     ),
     ("椭圆  E  ·  Shift 拖出正圆", Action::Tool(Tool::Ellipse)),
     (
-        "箭头  A / Shift+3  ·  Shift 锁定 45°",
+        "箭头  A / Shift+3  ·  拖两端改方向和长短，Shift 锁定 45°",
         Action::Tool(Tool::Arrow),
     ),
     (
         "画笔  B / Shift+5  ·  Shift 画直线",
         Action::Tool(Tool::Pen),
     ),
-    ("文字  T / Shift+8", Action::Tool(Tool::Text)),
+    (
+        "文字  T / Shift+8  ·  回车换行，Esc 结束，拖动移动，滚轮调字号",
+        Action::Tool(Tool::Text),
+    ),
     ("序号  N / Shift+4", Action::Tool(Tool::Number)),
     (
         "马赛克  M / Shift+7  ·  可框选或涂抹",
@@ -159,7 +162,7 @@ fn adjacent_y(area: Area, screen: Area, height: i32, gap: i32, prefer_below: boo
 }
 
 pub(crate) struct Toolbar {
-    font: HFONT,
+    pub(super) font: HFONT,
     dpi: i32,
     icons: icons::Icons,
 }
@@ -207,7 +210,9 @@ impl Toolbar {
     }
 
     fn layout(&self, editor: &Editor) -> Option<Layout> {
-        if editor.hidden || editor.dragging() || editor.tool == Tool::Picker {
+        // 只有重新框选时才随拖动隐藏工具栏，绘制和移动标注时保持原位。
+        let selecting = editor.tool == Tool::Select && editor.dragging();
+        if editor.hidden || selecting {
             return None;
         }
         let selection = editor.selection()?;
@@ -259,9 +264,9 @@ impl Toolbar {
             let anchor = center(main.button(index));
             let count = options.len() as i32;
             let room = (screen.bottom - stack.bottom).max(stack.top - screen.top);
-            // 极窄屏优先保留全部按钮，数值退到选区尺寸旁。
+            // 极窄屏优先保留全部按钮，不再单独显示数值。槽宽按「400px」留足。
             let readout = if screen.width() >= self.px(280) {
-                self.px(108)
+                self.px(64)
             } else {
                 0
             };
@@ -364,10 +369,7 @@ impl Toolbar {
     }
 
     pub unsafe fn paint(&self, dc: HDC, editor: &Editor, _frame: &Frame) {
-        let Some(area) = editor
-            .visible_area()
-            .filter(|_| editor.tool != Tool::Picker)
-        else {
+        let Some(area) = editor.visible_area() else {
             return;
         };
         let saved = SaveDC(dc);
@@ -391,18 +393,13 @@ impl Toolbar {
                 let right = panel.area.right - panel.pad;
                 if right > last.right {
                     let readout = Area::new(last.right + panel.pad, last.top, right, last.bottom);
-                    let value = if editor.tool == Tool::Mosaic {
-                        format!("色块 {} px", editor.mosaic_block)
-                    } else {
-                        format!("{} px  ·  {}%", editor.size(), editor.opacity)
-                    };
-                    badge(dc, readout, &value);
+                    paint_readout(dc, readout, &palette_value(editor));
                 }
             }
             for panel in layout.panels() {
                 for (index, &(hint, action)) in panel.items.iter().enumerate() {
                     let button = panel.button(index);
-                    if !button.contains(editor.cursor) {
+                    if editor.dragging() || !button.contains(editor.cursor) {
                         continue;
                     }
                     let detail;
@@ -413,8 +410,7 @@ impl Toolbar {
                         } else {
                             "线宽"
                         };
-                        detail =
-                            format!("{hint}  {px} px  ·  滚轮调{kind}  ·  Ctrl+滚轮调不透明度");
+                        detail = format!("{hint}  {px} px  ·  滚轮调{kind}");
                         &detail
                     } else {
                         hint
@@ -425,7 +421,55 @@ impl Toolbar {
                 }
             }
         }
+        self.paint_pick_notice(dc, editor);
         RestoreDC(dc, saved);
+    }
+
+    unsafe fn paint_pick_notice(&self, dc: HDC, editor: &Editor) {
+        let Some(notice) = &editor.pick_notice else {
+            return;
+        };
+        let label = if notice.ok {
+            format!("已取色 {}    右键或 Esc 回到截图", notice.text)
+        } else {
+            "没取到颜色    右键或 Esc 回到截图".to_owned()
+        };
+        let height = self.px(28);
+        let swatch = if notice.ok { height - self.px(10) } else { 0 };
+        let width = (label_width(&label, height) + swatch).min(editor.screen.width());
+        let gap = self.px(18);
+        let screen = editor.screen;
+        let mut x = notice.point.x + gap;
+        let mut y = notice.point.y + gap;
+        if x + width > screen.right {
+            x = notice.point.x - gap - width;
+        }
+        if y + height > screen.bottom {
+            y = notice.point.y - gap - height;
+        }
+        x = x.clamp(screen.left, (screen.right - width).max(screen.left));
+        y = y.clamp(screen.top, (screen.bottom - height).max(screen.top));
+        let area = Area::new(x, y, x + width, y + height);
+        rounded(dc, area, height / 3, INK);
+        let mut text_box = rect(area);
+        if notice.ok {
+            let chip = Area::new(
+                area.left + self.px(6),
+                area.top + self.px(6),
+                area.left + self.px(6) + swatch,
+                area.bottom - self.px(6),
+            );
+            rounded(dc, chip, self.px(4), editor.color);
+            text_box.left = chip.right + self.px(6);
+        }
+        SetTextColor(dc, WHITE);
+        DrawTextW(
+            dc,
+            wide(&label).as_ptr(),
+            -1,
+            &mut text_box,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
     }
 
     unsafe fn paint_selection(
@@ -436,21 +480,26 @@ impl Toolbar {
         layout: Option<&Layout>,
     ) {
         let screen = editor.screen;
-        let border = Area::new(
-            (area.left - 1).max(screen.left),
-            (area.top - 1).max(screen.top),
-            (area.right + 1).min(screen.right),
-            (area.bottom + 1).min(screen.bottom),
-        );
+        // 边框画在选区外侧，导出的像素不含这圈线。两像素以上才看得清。
+        let thickness = self.px(2).clamp(2, 4);
         SetDCBrushColor(dc, CYAN);
-        FrameRect(dc, &rect(border), GetStockObject(DC_BRUSH));
+        let brush = GetStockObject(DC_BRUSH);
+        for i in 1..=thickness {
+            let border = Area::new(
+                (area.left - i).max(screen.left),
+                (area.top - i).max(screen.top),
+                (area.right + i).min(screen.right),
+                (area.bottom + i).min(screen.bottom),
+            );
+            FrameRect(dc, &rect(border), brush);
+        }
         if editor.hidden {
             return;
         }
-        if editor.selection().is_some() && !editor.dragging() {
+        if editor.selection().is_some() && layout.is_some() {
             let radius = self
-                .px(3)
-                .min(5)
+                .px(5)
+                .clamp(4, 7)
                 .min((area.width().min(area.height()) / 5).max(1));
             let middle = center(area);
             for x in [area.left, middle.x, area.right - 1] {
@@ -462,48 +511,6 @@ impl Toolbar {
                     rounded(dc, dot, radius, CYAN);
                     rounded(dc, inset(dot, 1), radius, WHITE);
                 }
-            }
-        }
-
-        let screen = editor.monitor_for(area);
-        let mut size = format!("{} × {}", area.width(), area.height());
-        if let Some(mark) = editor.draft.as_ref().filter(|m| m.tool.has_style()) {
-            size.push_str(&format!("  ·  {} px  ·  {}%", mark.weight, mark.opacity));
-        } else if editor.tool.has_style() && screen.width() < self.px(280) {
-            size = format!("{} px  ·  {}%", editor.size(), editor.opacity);
-        }
-        let h = self.px(26);
-        let w = label_width(&size, h).min(screen.width());
-        let x = area.left.clamp(screen.left, screen.right - w);
-        let gap = self.px(8);
-        // 首选左上方。贴边小选区连内侧都放不下时，退到整组工具栏之外。
-        let fallback = layout.and_then(|layout| {
-            adjacent_y(
-                layout.redraw,
-                screen,
-                h,
-                gap,
-                area.top < screen.top + h + gap,
-            )
-        });
-        for y in [area.top - gap - h, area.top + gap, area.bottom + gap]
-            .into_iter()
-            .chain(fallback)
-        {
-            if y < screen.top || y + h > screen.bottom {
-                continue;
-            }
-            let overlaps = layout.is_some_and(|layout| {
-                layout.panels().any(|p| {
-                    p.area.left < x + w
-                        && p.area.right > x
-                        && p.area.top < y + h
-                        && p.area.bottom > y
-                })
-            });
-            if !overlaps {
-                badge(dc, Area::new(x, y, x + w, y + h), &size);
-                break;
             }
         }
     }
@@ -525,19 +532,27 @@ impl Toolbar {
                 || action == Action::Color(editor.color)
                 || matches!(action, Action::MosaicBlock(size) if size == editor.mosaic_block)
                 || matches!(action, Action::MosaicBrush(brush) if brush == editor.mosaic_brush);
-            let highlight = active || button.contains(editor.cursor);
+            let highlight = active || (!editor.dragging() && button.contains(editor.cursor));
             if highlight {
                 rounded(dc, inset(button, 1), pad * 3, TINT);
             }
             let c = center(button);
             match action {
                 Action::Color(color) => {
-                    let r = panel.cell / 3;
-                    SetDCBrushColor(dc, if active { BLUE } else { BORDER });
-                    Ellipse(dc, c.x - r, c.y - r, c.x + r, c.y + r);
-                    let r = r - if active { self.px(2).min(r / 2) } else { 1 };
-                    SetDCBrushColor(dc, color);
-                    Ellipse(dc, c.x - r, c.y - r, c.x + r, c.y + r);
+                    let radius = panel.cell / 3;
+                    let ring = if active {
+                        self.px(2).min(radius / 2)
+                    } else {
+                        1
+                    };
+                    smooth_disc(
+                        dc,
+                        c,
+                        radius,
+                        radius - ring,
+                        color,
+                        if active { BLUE } else { BORDER },
+                    );
                 }
                 Action::Weight(weight) => {
                     let r = ((weight + 1) * panel.cell / 24).max(1);
@@ -591,6 +606,71 @@ impl Toolbar {
     }
 }
 
+// GDI 的 Ellipse 只有实心像素。色块按 4×4 覆盖率与背景混合，斜边才不会出现台阶。
+unsafe fn smooth_disc(dc: HDC, center: Point, outer: i32, inner: i32, fill: u32, ring: u32) {
+    if outer < 1 {
+        return;
+    }
+    let inner = inner.clamp(0, outer);
+    let left = center.x - outer;
+    let top = center.y - outer;
+    let side = outer * 2;
+    const SCALE: i32 = 4;
+    let samples = (SCALE * SCALE) as u32;
+    let limit = |radius: i32| i64::from(radius) * i64::from(SCALE) * 2;
+    let (outer_limit, inner_limit) = (limit(outer), limit(inner));
+    for y in 0..side {
+        for x in 0..side {
+            let mut fill_count = 0;
+            let mut ring_count = 0;
+            for sy in 0..SCALE {
+                for sx in 0..SCALE {
+                    let dx = i64::from((x - outer) * SCALE + sx) * 2 + 1;
+                    let dy = i64::from((y - outer) * SCALE + sy) * 2 + 1;
+                    let distance = dx * dx + dy * dy;
+                    if distance < inner_limit * inner_limit {
+                        fill_count += 1;
+                    } else if distance < outer_limit * outer_limit {
+                        ring_count += 1;
+                    }
+                }
+            }
+            if fill_count + ring_count == 0 {
+                continue;
+            }
+            let background = GetPixel(dc, left + x, top + y);
+            if background == CLR_INVALID {
+                continue;
+            }
+            SetPixel(
+                dc,
+                left + x,
+                top + y,
+                blend_coverage(background, ring, fill, ring_count, fill_count, samples),
+            );
+        }
+    }
+}
+
+fn blend_coverage(
+    background: u32,
+    ring: u32,
+    fill: u32,
+    ring_count: u32,
+    fill_count: u32,
+    samples: u32,
+) -> u32 {
+    let outside = samples - ring_count - fill_count;
+    let mut color = 0;
+    for shift in [0, 8, 16] {
+        let mixed = ((background >> shift) & 255) * outside
+            + ((ring >> shift) & 255) * ring_count
+            + ((fill >> shift) & 255) * fill_count;
+        color |= ((mixed + samples / 2) / samples) << shift;
+    }
+    color
+}
+
 unsafe fn rounded(dc: HDC, area: Area, diameter: i32, color: u32) {
     SetDCBrushColor(dc, color);
     RoundRect(
@@ -601,6 +681,57 @@ unsafe fn rounded(dc: HDC, area: Area, diameter: i32, color: u32) {
         area.bottom,
         diameter.max(1),
         diameter.max(1),
+    );
+}
+
+fn style_value(size: i32) -> String {
+    format!("{size}px")
+}
+
+fn palette_value(editor: &Editor) -> String {
+    if editor.tool == Tool::Mosaic {
+        let size = editor
+            .draft
+            .as_ref()
+            .filter(|mark| mark.tool == Tool::Mosaic)
+            .map(|mark| mark.weight)
+            .unwrap_or(editor.mosaic_block);
+        return style_value(size);
+    }
+    if let Some(mark) = editor
+        .draft
+        .as_ref()
+        .filter(|mark| mark.tool == editor.tool)
+    {
+        return style_value(mark.weight);
+    }
+    style_value(editor.size())
+}
+
+/// 字号直接写在白条上，左边一根细分隔线。
+unsafe fn paint_readout(dc: HDC, area: Area, text: &str) {
+    let inset = area.height() / 5;
+    let divider = RECT {
+        left: area.left,
+        top: area.top + inset,
+        right: area.left + 1,
+        bottom: area.bottom - inset,
+    };
+    SetDCBrushColor(dc, BORDER);
+    FillRect(dc, &divider, GetStockObject(DC_BRUSH));
+    let mut text_box = RECT {
+        left: area.left + 8,
+        top: area.top,
+        right: area.right - 2,
+        bottom: area.bottom,
+    };
+    SetTextColor(dc, INK);
+    DrawTextW(
+        dc,
+        wide(text).as_ptr(),
+        -1,
+        &mut text_box,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 }
 
@@ -622,6 +753,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arrow_gestures_keep_toolbar_and_palette_in_place() {
+        let bar = Toolbar::new(96, 1280);
+        let mut editor = Editor::new(1280, 720);
+        editor.select_area(Area::new(50, 50, 1000, 400));
+        editor.apply(Action::Tool(Tool::Arrow));
+        let initial = bar.layout(&editor).unwrap();
+        let palette = initial.palette.unwrap().area;
+        let check = |editor: &Editor| {
+            let layout = bar.layout(editor).expect("绘制箭头时工具栏应保持可见");
+            assert_eq!(layout.main.area, initial.main.area);
+            assert_eq!(layout.palette.unwrap().area, palette);
+        };
+        for (start, end) in [
+            (Point::new(100, 100), Point::new(400, 100)),
+            (Point::new(250, 100), Point::new(250, 150)),
+            (Point::new(400, 150), Point::new(500, 230)),
+        ] {
+            editor.begin(start);
+            check(&editor);
+            editor.drag(end);
+            check(&editor);
+            editor.end(end);
+            check(&editor);
+            assert_eq!(editor.marks.len(), 1);
+        }
+    }
+
+    #[test]
+    fn other_annotations_keep_toolbar_and_palette_in_place() {
+        let bar = Toolbar::new(96, 1280);
+        for tool in [
+            Tool::Rectangle,
+            Tool::Ellipse,
+            Tool::Pen,
+            Tool::Mosaic,
+            Tool::Number,
+        ] {
+            let mut editor = Editor::new(1280, 720);
+            editor.select_area(Area::new(50, 50, 1000, 400));
+            editor.apply(Action::Tool(tool));
+            let initial = bar.layout(&editor).unwrap();
+            let check = |editor: &Editor| {
+                let layout = bar.layout(editor).expect("标注时工具栏应保持可见");
+                assert_eq!(layout.main.area, initial.main.area, "{tool:?}");
+                assert_eq!(
+                    layout.palette.unwrap().area,
+                    initial.palette.unwrap().area,
+                    "{tool:?}"
+                );
+            };
+            editor.begin(Point::new(100, 100));
+            check(&editor);
+            editor.drag(Point::new(250, 200));
+            check(&editor);
+            editor.end(Point::new(250, 200));
+            check(&editor);
+        }
+    }
+
+    #[test]
+    fn pressing_existing_text_keeps_the_style_bar() {
+        let bar = Toolbar::new(96, 800);
+        let mut editor = Editor::new(800, 400);
+        editor.apply(Action::Full);
+        editor.apply(Action::Tool(Tool::Text));
+        editor.apply(Action::Color(0x00ff00));
+        editor.apply(Action::Weight(20));
+        let origin = Point::new(80, 90);
+        editor.add_text(origin, "标题".into());
+        editor.apply(Action::Color(0x0000ff));
+        editor.apply(Action::Weight(40));
+        editor.begin(Point::new(origin.x + 2, origin.y + 2));
+        assert!(editor.draft.is_some());
+        assert!(!editor.dragging());
+        assert!(bar.bounds(&editor).is_some());
+        let initial = bar.layout(&editor).unwrap();
+        editor.drag(Point::new(origin.x + 30, origin.y + 24));
+        assert!(editor.dragging());
+        let layout = bar.layout(&editor).unwrap();
+        assert_eq!(layout.main.area, initial.main.area);
+        assert_eq!(layout.palette.unwrap().area, initial.palette.unwrap().area);
+    }
+
+    #[test]
     fn no_panel_during_preview_drag_or_picker() {
         let bar = Toolbar::new(96, 1280);
         let mut editor = Editor::new(1280, 720);
@@ -631,8 +846,9 @@ mod tests {
         editor.drag(Point::new(300, 200));
         assert!(bar.bounds(&editor).is_none());
         editor.end(Point::new(300, 200));
+        let after = bar.layout(&editor).unwrap().main.area;
         editor.apply(Action::Tool(Tool::Picker));
-        assert!(bar.bounds(&editor).is_none());
+        assert_eq!(bar.layout(&editor).unwrap().main.area, after);
     }
 
     #[test]
@@ -735,7 +951,8 @@ mod tests {
             editor.wheel(120, false);
             let thicker = render(&editor);
             editor.wheel(-120, true);
-            assert!(before != thicker && thicker != render(&editor));
+            assert_ne!(before, thicker);
+            assert_eq!(thicker, render(&editor));
             assert!(bar.contains(&editor, center(readout)));
             assert_eq!(bar.hit_test(&editor, center(readout)), None);
         }
@@ -771,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn size_remains_visible_for_tiny_selection_at_top_edge() {
+    fn tiny_selection_does_not_show_a_size_badge() {
         let mut editor = Editor::new(800, 400);
         editor.select_area(Area::new(0, 0, 8, 8));
         let frame = Frame::synthetic(800, 400, &vec![255; 800 * 400 * 4]).unwrap();
@@ -787,7 +1004,7 @@ mod tests {
                 !main.contains(p) && pixel[..3] == INK.to_be_bytes()[1..]
             })
             .count();
-        assert!(badge_pixels > 100);
+        assert_eq!(badge_pixels, 0);
     }
 
     #[test]
@@ -829,5 +1046,26 @@ mod tests {
                 area.crop(&hovered.pixels, 800).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn color_swatches_blend_their_edges() {
+        let mut editor = Editor::new(800, 400);
+        editor.select_area(Area::new(100, 70, 720, 220));
+        editor.apply(Action::Tool(Tool::Arrow));
+        let frame = Frame::synthetic(800, 400, &vec![140; 800 * 400 * 4]).unwrap();
+        let bar = Toolbar::new(96, 800);
+        let image = frame.render_sample(&editor, |dc| unsafe { bar.paint(dc, &editor, &frame) });
+        let button = bar.layout(&editor).unwrap().palette.unwrap().button(0);
+        let mut greens = std::collections::BTreeSet::new();
+        for pixel in button
+            .crop(&image.pixels, 800)
+            .unwrap()
+            .pixels
+            .chunks_exact(4)
+        {
+            greens.insert(pixel[1]);
+        }
+        assert!(greens.len() > 6, "{greens:?}");
     }
 }

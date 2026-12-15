@@ -31,6 +31,19 @@ impl Point {
         let [b, g, r] = [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
         format!("#{r:02X}{g:02X}{b:02X}")
     }
+
+    pub fn channels(self, pixels: &[u8], stride: usize) -> (u8, u8, u8) {
+        let offset = (self.y as usize * stride + self.x as usize) * 4;
+        let [b, g, r] = [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
+        (r, g, b)
+    }
+
+    /// COLORREF：低字节是红。和上面的十六进制字符串是同一次取样。
+    pub fn color_ref(self, pixels: &[u8], stride: usize) -> u32 {
+        let offset = (self.y as usize * stride + self.x as usize) * 4;
+        let [b, g, r] = [pixels[offset], pixels[offset + 1], pixels[offset + 2]];
+        u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16)
+    }
 }
 
 /// 与 Win32 RECT 一致：左上包含，右下不包含。
@@ -131,6 +144,14 @@ impl Tool {
             _ => weight,
         }
     }
+
+    /// 线宽到 50 已经很粗。文字要能做成标题，单独放到 400。
+    pub fn max_px(self) -> i32 {
+        match self {
+            Self::Text => 400,
+            _ => 50,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +249,31 @@ impl Mark {
     }
 
     pub fn bounds(&self) -> Area {
+        if self.tool == Tool::Text {
+            let size = self.weight.max(1);
+            // Microsoft YaHei UI 在 -size 字高下实际行高约 1.33 倍。
+            let line_height = ((size * 4 + 2) / 3).max(size);
+            let mut width = size;
+            let mut lines = 0;
+            for line in self.text.split('\n') {
+                lines += 1;
+                let mut line_width = 0;
+                for c in line.chars() {
+                    line_width += if c.is_ascii() {
+                        (size * 3 + 3) / 5
+                    } else {
+                        size
+                    };
+                }
+                width = width.max(line_width);
+            }
+            return Area::new(
+                self.start.x,
+                self.start.y,
+                self.start.x + width,
+                self.start.y + line_height * lines.max(1),
+            );
+        }
         let mut bounds = Area::between(self.start, self.end);
         for p in &self.path {
             bounds.left = bounds.left.min(p.x);
@@ -302,15 +348,9 @@ impl Mark {
                 (d.x as f64).hypot(d.y as f64) <= self.number_radius() as f64
             }
             Tool::Text => {
-                // 文字实际宽度由绘制层决定，这里按半角和全角估算点击范围。
-                let size = self.weight;
-                let width: i32 = self
-                    .text
-                    .chars()
-                    .map(|c| if c.is_ascii() { (size + 1) / 2 } else { size })
-                    .sum();
-                let d = p.relative_to(self.start);
-                (0..width).contains(&d.x) && (0..size).contains(&d.y)
+                // 四周留少量点击缓冲，悬停或拖动文字时更容易命中。
+                let b = self.bounds();
+                (b.left - 4..b.right + 4).contains(&p.x) && (b.top - 4..b.bottom + 4).contains(&p.y)
             }
             Tool::Select | Tool::Picker => false,
         }
@@ -322,8 +362,12 @@ enum Edit {
     Insert(usize, Mark),
     Remove(usize),
     Change(usize, Point, Style),
+    /// 改箭头两端。保存修改前的起点、终点和样式。
+    Reshape(usize, Point, Point, Style),
     /// 一次撤销同时回退连续的样式调整和标注本身。
     Group(Vec<Edit>),
+    /// 改一段已提交文字，保存修改前的内容。
+    Retext(usize, String),
 }
 
 impl Edit {
@@ -343,6 +387,14 @@ impl Edit {
                 mark.set_style(style);
                 previous
             }
+            Self::Reshape(index, start, end, style) => {
+                let mark = &mut marks[index];
+                let previous = Self::Reshape(index, mark.start, mark.end, mark.style());
+                mark.start = start;
+                mark.end = end;
+                mark.set_style(style);
+                previous
+            }
             Self::Group(edits) => {
                 let mut inverse = Vec::with_capacity(edits.len());
                 for edit in edits {
@@ -351,8 +403,21 @@ impl Edit {
                 inverse.reverse();
                 Self::Group(inverse)
             }
+            Self::Retext(index, text) => {
+                Self::Retext(index, std::mem::replace(&mut marks[index].text, text))
+            }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grip {
+    /// 整支平移。
+    Move,
+    /// 拖箭头尖，改变方向和长短。
+    Head,
+    /// 拖箭头尾。
+    Tail,
 }
 
 struct Moving {
@@ -361,6 +426,9 @@ struct Moving {
     bounds: Area,
     offset: Point,
     style: Style,
+    grip: Grip,
+    origin_start: Point,
+    origin_end: Point,
 }
 
 // 每种操作单独累计高精度滚轮的余量；单条消息也可能跨过多格。
@@ -377,6 +445,13 @@ fn wheel_steps(remainder: &mut i32, delta: i16) -> i32 {
     total / WHEEL_DELTA as i32
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickNotice {
+    pub point: Point,
+    pub text: String,
+    pub ok: bool,
+}
+
 /// 选区调整只改变裁剪范围，已提交的标注始终使用冻屏坐标。
 pub(crate) struct Editor {
     pub screen: Area,
@@ -387,6 +462,10 @@ pub(crate) struct Editor {
     pub draft: Option<Mark>,
     pub hidden: bool,
     pub result: Option<Action>,
+    /// 取色点。窗口继续留着，由截图循环把颜色写入剪贴板。
+    pub sample: Option<Point>,
+    /// 最近一次取色的结果，画在取样点旁边，直到退出取色。
+    pub pick_notice: Option<PickNotice>,
     pub ocr_request: bool,
     pub hover: Option<Area>,
     pub color: u32,
@@ -395,7 +474,8 @@ pub(crate) struct Editor {
     pub(crate) mosaic_block: i32,
     pub(crate) mosaic_brush: bool,
     pub(super) arrow_size: i32,
-    text_size: i32,
+    pub(super) editing_text: Option<usize>,
+    pub(super) text_size: i32,
     number_size: i32,
     wheel: Wheel,
     shift: bool,
@@ -419,6 +499,8 @@ impl Editor {
             draft: None,
             hidden: false,
             result: None,
+            sample: None,
+            pick_notice: None,
             ocr_request: false,
             hover: None,
             color: 0x004643ff,
@@ -427,6 +509,7 @@ impl Editor {
             mosaic_block: 12,
             mosaic_brush: false,
             arrow_size: 3,
+            editing_text: None,
             text_size: Tool::Text.preset(3),
             number_size: Tool::Number.preset(3),
             wheel: Wheel::default(),
@@ -443,6 +526,7 @@ impl Editor {
 
     fn clear_marks(&mut self) {
         self.active = None;
+        self.editing_text = None;
         self.marks.clear();
         self.undo.clear();
         self.redo.clear();
@@ -462,6 +546,17 @@ impl Editor {
         }
     }
 
+    /// 取色时先回到截图，不关掉冻屏。
+    pub fn leave_picker(&mut self) -> bool {
+        if self.tool != Tool::Picker {
+            return false;
+        }
+        self.tool = Tool::Select;
+        self.sample = None;
+        self.pick_notice = None;
+        true
+    }
+
     pub fn back(&mut self) {
         if self.draft.is_some() {
             self.cancel_drag();
@@ -476,6 +571,17 @@ impl Editor {
 
     pub fn size(&self) -> i32 {
         self.size_for(self.tool)
+    }
+
+    /// 文字卡片上下各留 8 像素。选区更矮时，字号停在还能完整放下的一档。
+    fn size_limit(&self) -> i32 {
+        let mut limit = self.tool.max_px();
+        if self.tool == Tool::Text {
+            if let Some(area) = self.selection() {
+                limit = limit.min((area.height() - 16).max(1));
+            }
+        }
+        limit
     }
 
     fn size_for(&self, tool: Tool) -> i32 {
@@ -532,23 +638,15 @@ impl Editor {
         self.commit(Edit::Change(index, Point::new(0, 0), style));
     }
 
-    /// 当前草稿或选中标注的绘制范围，含线宽和箭头两侧。滚轮改粗细后用它重画。
-    pub fn styled_outline(&self) -> Option<Area> {
-        let styled = |mark: &Mark| mark.tool.has_style() || mark.tool == Tool::Mosaic;
-        let mark = self
-            .draft
-            .as_ref()
-            .filter(|mark| styled(mark))
-            .or_else(|| {
-                self.active
-                    .and_then(|index| self.marks.get(index))
-                    .filter(|mark| styled(mark))
-            })?;
+    fn mark_outline(&self, mark: &Mark) -> Option<Area> {
+        if !(mark.tool.has_style() || mark.tool == Tool::Mosaic) {
+            return None;
+        }
         let pad = match mark.tool {
             Tool::Mosaic => mark.weight + 4,
             Tool::Arrow => 12 + mark.weight * 4,
             Tool::Number => mark.number_radius() + 4,
-            Tool::Text => mark.weight + 8,
+            Tool::Text => mark.weight + 12,
             _ => mark.weight + 8,
         };
         let bounds = mark.bounds();
@@ -558,6 +656,46 @@ impl Editor {
             bounds.right + pad,
             bounds.bottom + pad,
         ))
+    }
+
+    /// 鼠标停在箭头尖或尾上时，可以拖这一端改方向和长短。
+    pub fn arrow_handle(&self, point: Point) -> bool {
+        self.marks
+            .iter()
+            .rev()
+            .any(|mark| arrow_grip(mark, point) != Grip::Move)
+    }
+
+    /// 命中当前工具下的已有标注，用来切换拖动光标、双击改字和悬停滚轮缩放。
+    pub fn hit_mark_index(&self, point: Point) -> Option<usize> {
+        if matches!(self.tool, Tool::Select | Tool::Picker)
+            || !self.selected.is_some_and(|area| area.contains(point))
+        {
+            return None;
+        }
+        let point = self.screen.clamp(point);
+        self.marks
+            .iter()
+            .rposition(|mark| mark.tool == self.tool && mark.hit(point))
+    }
+
+    /// 当前草稿或选中标注的绘制范围，含线宽和箭头两侧。滚轮改粗细后用它重画。
+    pub fn styled_outline(&self) -> Option<Area> {
+        let mark = self
+            .draft
+            .as_ref()
+            .or_else(|| self.active.and_then(|index| self.marks.get(index)))?;
+        self.mark_outline(mark)
+    }
+
+    /// 滚轮缩放前需要重画的区域；文字工具悬停在已有文字上时按该文字计算。
+    pub fn wheel_outline(&self) -> Option<Area> {
+        if self.draft.is_none() && self.tool == Tool::Text {
+            if let Some(index) = self.hit_mark_index(self.cursor) {
+                return self.mark_outline(&self.marks[index]);
+            }
+        }
+        self.styled_outline()
     }
 
     /// 返回需要切换的窗口层级数。框选后滚轮只修改支持样式的标注。
@@ -590,16 +728,32 @@ impl Editor {
         if !self.tool.has_style() {
             return 0;
         }
-        let mut style = self
-            .draft
-            .as_ref()
-            .map_or_else(|| self.style(), Mark::style);
+        // 光标停在已写好的文字上时，滚轮改的是这一段，而不是下一次输入的字号。
+        // 正在输入时不能按鼠标位置重选，否则会丢掉刚刚换上的颜色。
+        if self.draft.is_none() && self.tool == Tool::Text && self.editing_text.is_none() {
+            self.active = self.hit_mark_index(self.cursor);
+        }
+        let mut style = if self.editing_text.is_some() {
+            self.style()
+        } else if let Some(draft) = &self.draft {
+            draft.style()
+        } else if let Some(mark) = self
+            .active
+            .and_then(|index| self.marks.get(index))
+            .filter(|mark| mark.tool == self.tool)
+        {
+            mark.style()
+        } else {
+            self.style()
+        };
         if ctrl {
             let steps = wheel_steps(&mut self.wheel.opacity, delta);
             style.opacity = (style.opacity + steps * 5).clamp(5, 100);
         } else {
             let steps = wheel_steps(&mut self.wheel.size, delta);
-            style.weight = (style.weight + steps).clamp(1, 50);
+            // 已经超过选区能放下的字号时，不再被一次滚轮拽回去，只允许继续缩小。
+            let ceiling = self.size_limit().max(style.weight);
+            style.weight = (style.weight + steps).clamp(1, ceiling);
         }
         self.change_style(style);
         0
@@ -674,10 +828,19 @@ impl Editor {
             Action::Tool(tool) if self.selected.is_some() => {
                 self.active = None;
                 self.wheel = Wheel::default();
+                if tool != Tool::Picker {
+                    self.pick_notice = None;
+                    self.sample = None;
+                }
                 self.tool = tool;
             }
             Action::ToggleBar => self.hidden = !self.hidden,
-            Action::Pick => self.result = Some(action),
+            Action::Pick => {
+                // 不结束截图。选区和标注留在原地，可以继续点其他位置。
+                self.active = None;
+                self.sample = Some(self.cursor);
+                self.tool = Tool::Picker;
+            }
             Action::Ocr if self.selected.is_some() => self.ocr_request = true,
             Action::Copy | Action::Stick | Action::Save | Action::Long
                 if self.selected.is_some() =>
@@ -708,9 +871,64 @@ impl Editor {
         {
             return;
         }
-        self.active = None;
         let mark = self.new_mark(Tool::Text, point, text);
         self.commit(Edit::Insert(self.marks.len(), mark));
+        self.active = Some(self.marks.len() - 1);
+    }
+
+    /// 结束一段文字。空内容会删掉正在修改的标注，新文字仍走插入。
+    pub fn commit_text(&mut self, index: Option<usize>, anchor: Point, text: String) {
+        let text = text.replace("\r\n", "\n");
+        if let Some(index) = index {
+            if !self
+                .marks
+                .get(index)
+                .is_some_and(|mark| mark.tool == Tool::Text)
+            {
+                return;
+            }
+            if text.trim().is_empty() {
+                self.active = None;
+                self.commit(Edit::Remove(index));
+                return;
+            }
+            // 输入框里看到的颜色和字号要一起留下。只改文字的话，缩小或换色会在点到别处时丢掉。
+            self.active = Some(index);
+            let style = self.style();
+            if self.marks[index].style() != style {
+                self.change_style(style);
+            }
+            if self.marks[index].text != text {
+                let previous = std::mem::replace(&mut self.marks[index].text, text);
+                self.undo.push(Edit::Retext(index, previous));
+                self.redo.clear();
+            }
+            return;
+        }
+        self.add_text(anchor, text);
+    }
+
+    /// 再次编辑时，颜色和字号跟这段文字走，而不是跟下一次新建的默认值。
+    pub fn use_text_style(&mut self, index: usize) {
+        let Some(mark) = self.marks.get(index) else {
+            return;
+        };
+        if mark.tool != Tool::Text {
+            return;
+        }
+        let style = mark.style();
+        self.remember_style(style);
+        self.active = Some(index);
+    }
+
+    /// 点在文字上但几乎没有拖动时，松开鼠标应进入编辑，而不是记成一次移动。
+    pub fn unmoved_text(&self) -> Option<usize> {
+        let moving = self.moving.as_ref()?;
+        let mark = self.draft.as_ref()?;
+        if mark.tool != Tool::Text || moving.offset.x.abs() > 3 || moving.offset.y.abs() > 3 {
+            return None;
+        }
+        Some(moving.index)
     }
 
     pub fn begin(&mut self, point: Point) {
@@ -735,18 +953,20 @@ impl Editor {
             return;
         }
         // 同工具优先命中最上层标注。暂时移到草稿，避免预览同时绘制新旧位置。
-        if let Some(index) = self
-            .marks
-            .iter()
-            .rposition(|m| m.tool == self.tool && m.hit(start))
-        {
+        if let Some(index) = self.marks.iter().rposition(|m| {
+            m.tool == self.tool && (m.hit(start) || arrow_grip(m, start) != Grip::Move)
+        }) {
             let mark = self.marks.remove(index);
+            let grip = arrow_grip(&mark, start);
             self.moving = Some(Moving {
                 index,
                 anchor: start,
                 bounds: mark.bounds(),
                 offset: Point::new(0, 0),
                 style: mark.style(),
+                grip,
+                origin_start: mark.start,
+                origin_end: mark.end,
             });
             self.draft = Some(mark);
             return;
@@ -795,6 +1015,23 @@ impl Editor {
         let bounds = self.selected.unwrap_or(self.screen);
         let mut end = bounds.clamp(point);
         if let Some(moving) = &mut self.moving {
+            if moving.grip != Grip::Move && mark.tool == Tool::Arrow {
+                let mut next = end;
+                let fixed = if moving.grip == Grip::Head {
+                    mark.start
+                } else {
+                    mark.end
+                };
+                if self.shift {
+                    next = constrained_end(Tool::Arrow, fixed, next, bounds);
+                }
+                if moving.grip == Grip::Head {
+                    mark.end = next;
+                } else {
+                    mark.start = next;
+                }
+                return;
+            }
             // 选区可能已缩小。允许把裁掉的部分拖回来，但不能继续拖远。
             let a = moving.bounds;
             let delta = end.relative_to(moving.anchor);
@@ -860,6 +1097,22 @@ impl Editor {
         }
         if let Some(moving) = self.moving.take() {
             self.active = Some(moving.index);
+            if moving.grip != Grip::Move {
+                if mark.start != moving.origin_start
+                    || mark.end != moving.origin_end
+                    || mark.style() != moving.style
+                {
+                    self.undo.push(Edit::Reshape(
+                        moving.index,
+                        moving.origin_start,
+                        moving.origin_end,
+                        moving.style,
+                    ));
+                    self.redo.clear();
+                }
+                self.marks.insert(moving.index, mark);
+                return;
+            }
             let delta = moving.offset;
             if delta != Point::new(0, 0) || mark.style() != moving.style {
                 self.undo.push(Edit::Change(
@@ -882,9 +1135,9 @@ impl Editor {
             return;
         }
         let index = self.marks.len();
-        let adjustable = matches!(mark.tool, Tool::Arrow | Tool::Mosaic);
+        let adjustable = mark.tool.has_style() || mark.tool == Tool::Mosaic;
         self.commit(Edit::Insert(index, mark));
-        // 松开鼠标后继续调节刚画好的箭头，下一次落笔时再解除选中。
+        // 松开后滚轮继续调节刚画完的这一笔。下一次落笔或换工具时再解除。
         if adjustable {
             self.active = Some(index);
         }
@@ -894,10 +1147,37 @@ impl Editor {
         self.pressed_hover = None;
         self.freehand = None;
         if let (Some(moving), Some(mut mark)) = (self.moving.take(), self.draft.take()) {
-            mark.translate(Point::new(-moving.offset.x, -moving.offset.y));
+            if moving.grip == Grip::Move {
+                mark.translate(Point::new(-moving.offset.x, -moving.offset.y));
+            } else {
+                mark.start = moving.origin_start;
+                mark.end = moving.origin_end;
+            }
             mark.set_style(moving.style);
             self.marks.insert(moving.index, mark);
         }
+    }
+}
+
+/// 点在箭头尖或尾附近时拖的是这一端，用来改方向和长短。箭身中间仍是整支移动。
+fn arrow_grip(mark: &Mark, point: Point) -> Grip {
+    if mark.tool != Tool::Arrow {
+        return Grip::Move;
+    }
+    let head_reach = f64::from(mark.weight.max(1) * 2 + 10);
+    let tail_reach = f64::from(mark.weight.max(1) + 8);
+    let distance = |end: Point| {
+        let delta = point.relative_to(end);
+        (delta.x as f64).hypot(delta.y as f64)
+    };
+    let head = distance(mark.end);
+    let tail = distance(mark.start);
+    if head <= head_reach && head <= tail {
+        Grip::Head
+    } else if tail <= tail_reach {
+        Grip::Tail
+    } else {
+        Grip::Move
     }
 }
 
@@ -1101,6 +1381,29 @@ mod tests {
     }
 
     #[test]
+    fn dragging_the_arrow_head_turns_it_without_moving_the_tail() {
+        let mut editor = Editor::new(200, 120);
+        editor.apply(Action::Full);
+        editor.apply(Action::Tool(Tool::Arrow));
+        editor.begin(Point::new(40, 60));
+        editor.end(Point::new(120, 60));
+        let tail = editor.marks[0].start;
+        let thick = editor.marks[0].weight;
+        editor.begin(Point::new(120, 60));
+        editor.drag(Point::new(120, 30));
+        editor.end(Point::new(120, 30));
+        assert_eq!(editor.marks[0].start, tail);
+        assert_eq!(editor.marks[0].end, Point::new(120, 30));
+        editor.wheel(120, false);
+        assert!(editor.marks[0].weight > thick);
+        editor.apply(Action::Undo);
+        assert_eq!(editor.marks[0].weight, thick);
+        assert_eq!(editor.marks[0].end, Point::new(120, 30));
+        editor.apply(Action::Undo);
+        assert_eq!(editor.marks[0].end, Point::new(120, 60));
+    }
+
+    #[test]
     fn restored_arrow_size_is_independent_of_pen_and_rectangle() {
         let mut editor = selected();
         editor.arrow_size = 8;
@@ -1120,6 +1423,63 @@ mod tests {
     }
 
     #[test]
+    fn recolor_then_shrink_stays_after_clicking_away() {
+        let mut editor = selected();
+        editor.apply(Action::Tool(Tool::Text));
+        editor.apply(Action::Color(0x00111111));
+        editor.apply(Action::Weight(24));
+        let origin = Point::new(25, 20);
+        editor.add_text(origin, "标题".into());
+        editor.apply(Action::Tool(Tool::Select));
+        editor.apply(Action::Tool(Tool::Text));
+        editor.editing_text = Some(0);
+        editor.apply(Action::Color(0x0000ff00));
+        assert_ne!(editor.marks[0].color, 0x0000ff00);
+        editor.drag(origin);
+        let size_before = editor.size();
+        editor.wheel(-120, false);
+        assert_eq!(editor.color, 0x0000ff00);
+        assert!(editor.size() < size_before);
+        editor.commit_text(Some(0), origin, "标题".into());
+        assert_eq!(editor.marks[0].color, 0x0000ff00);
+        assert_eq!(editor.marks[0].weight, editor.size());
+    }
+
+    #[test]
+    fn reopening_text_restores_that_marks_color_and_size() {
+        let mut editor = selected();
+        editor.apply(Action::Tool(Tool::Text));
+        editor.apply(Action::Color(0x00111111));
+        editor.apply(Action::Weight(18));
+        editor.add_text(Point::new(25, 20), "甲".into());
+        editor.apply(Action::Tool(Tool::Select));
+        editor.apply(Action::Tool(Tool::Text));
+        editor.apply(Action::Color(0x00222222));
+        editor.apply(Action::Weight(30));
+        assert_ne!(editor.marks[0].color, editor.color);
+        editor.use_text_style(0);
+        assert_eq!(editor.color, editor.marks[0].color);
+        assert_eq!(editor.size(), editor.marks[0].weight);
+    }
+
+    #[test]
+    fn wheel_over_text_resizes_only_that_mark() {
+        let mut editor = selected();
+        editor.apply(Action::Tool(Tool::Text));
+        let p = Point::new(25, 20);
+        editor.add_text(p, "字".into());
+        editor.drag(p);
+        let before = editor.marks[0].weight;
+        editor.wheel(120, false);
+        assert!(editor.marks[0].weight > before);
+        editor.drag(Point::new(90, 70));
+        let stayed = editor.marks[0].weight;
+        editor.wheel(120, false);
+        assert_eq!(editor.marks[0].weight, stayed);
+        assert!(editor.size() > stayed);
+    }
+
+    #[test]
     fn text_and_numbers_keep_style_and_reject_duplicate_clicks() {
         let mut editor = selected();
         let p = Point::new(25, 20);
@@ -1130,6 +1490,15 @@ mod tests {
         editor.add_text(p, "  ".into());
         editor.add_text(Point::new(0, 0), "外部".into());
         editor.add_text(p, "说明".into());
+        editor.commit_text(Some(0), p, "第一行\n第二行".into());
+        let written = editor.marks[0].bounds();
+        assert!(editor.marks[0].hit(Point::new(written.left + 1, written.bottom - 1)));
+        editor.commit_text(Some(0), p, " \n".into());
+        assert!(editor.marks.is_empty());
+        editor.apply(Action::Undo);
+        assert_eq!(editor.marks[0].text, "第一行\n第二行");
+        editor.apply(Action::Undo);
+        assert_eq!(editor.marks[0].text, "说明");
         editor.apply(Action::Tool(Tool::Number));
         editor.apply(Action::Color(0x123456));
         editor.apply(Action::Weight(5));

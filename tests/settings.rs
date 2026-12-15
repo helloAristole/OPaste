@@ -24,6 +24,41 @@ fn with_temp_dir(test: impl FnOnce(&Path)) {
 }
 
 #[test]
+fn line_size_survives_restart_and_rejects_invalid_values() {
+    with_temp_dir(|dir| {
+        assert_eq!(settings::load_line_size(dir), 3);
+        for size in [1, 50, 12] {
+            settings::save_line_size(dir, size).unwrap();
+            assert_eq!(settings::load_line_size(dir), size);
+        }
+        assert!(settings::save_line_size(dir, 0).is_err());
+        assert_eq!(settings::load_line_size(dir), 12);
+        for invalid in ["0", "-1", "51", "损坏"] {
+            fs::write(dir.join("line-size.txt"), invalid).unwrap();
+            assert_eq!(settings::load_line_size(dir), 3);
+        }
+    });
+}
+
+#[test]
+fn text_size_survives_restart_and_rejects_invalid_values() {
+    with_temp_dir(|dir| {
+        assert_eq!(settings::load_text_size(dir), settings::DEFAULT_TEXT_SIZE);
+        for size in [1, 400, 28] {
+            settings::save_text_size(dir, size).unwrap();
+            assert_eq!(settings::load_text_size(dir), size);
+        }
+        assert!(settings::save_text_size(dir, 0).is_err());
+        assert!(settings::save_text_size(dir, 401).is_err());
+        assert_eq!(settings::load_text_size(dir), 28);
+        for invalid in ["0", "-1", "401", "损坏"] {
+            fs::write(dir.join("text-size.txt"), invalid).unwrap();
+            assert_eq!(settings::load_text_size(dir), settings::DEFAULT_TEXT_SIZE);
+        }
+    });
+}
+
+#[test]
 fn arrow_size_survives_restart_and_rejects_invalid_values() {
     with_temp_dir(|dir| {
         assert_eq!(settings::load_arrow_size(dir), 3);

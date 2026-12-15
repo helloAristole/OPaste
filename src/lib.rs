@@ -9,7 +9,7 @@ pub enum Clip {
     Image(Bitmap),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
@@ -77,4 +77,48 @@ impl Default for Limits {
 
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// 有链接、图片、样式或其他标签时才算富文本。纯文本外壳和换行标签不算。
+pub fn html_has_formatting(html: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(html) else {
+        return true;
+    };
+    let Some(start) = text.find("<!--StartFragment-->") else {
+        return true;
+    };
+    let rest = &text[start + "<!--StartFragment-->".len()..];
+    let Some(end) = rest.find("<!--EndFragment-->") else {
+        return true;
+    };
+    fragment_has_formatting(&rest[..end])
+}
+
+fn fragment_has_formatting(fragment: &str) -> bool {
+    let mut rest = fragment;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at + 1..];
+        if rest.starts_with("!--") {
+            let Some(close) = rest.find("-->") else {
+                return true;
+            };
+            rest = &rest[close + 3..];
+            continue;
+        }
+        let Some(end) = rest.find('>') else {
+            return true;
+        };
+        let tag = rest[..end].trim();
+        rest = &rest[end + 1..];
+        let tag = tag.strip_suffix('/').unwrap_or(tag).trim();
+        let name = tag.split_whitespace().next().unwrap_or("");
+        if tag != name {
+            return true;
+        }
+        let name = name.trim_start_matches('/').to_ascii_lowercase();
+        if !matches!(name.as_str(), "br" | "p" | "div" | "span" | "html" | "body") {
+            return true;
+        }
+    }
+    false
 }

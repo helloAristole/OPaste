@@ -80,8 +80,8 @@ fn concurrent_upgrade_keeps_legacy_rows_and_recognizes_html() {
     });
     let rows = reader.list("", Filter::All, 0).unwrap();
     assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].id, 42);
     let old = &rows[0];
-    assert_eq!(old.id, 42);
     assert!(old.favorite && old.pinned && old.html);
     assert_eq!(old.time, "03-04 12:34");
     assert!(!old.source.is_empty());
@@ -93,8 +93,9 @@ fn concurrent_upgrade_keeps_legacy_rows_and_recognizes_html() {
             html: vec![1]
         }
     );
-    assert!(!rows[1].html && rows[1].thumbnail.is_none());
-    assert_eq!(rows[1].time, "12:34");
+    let image_row = rows.iter().find(|row| row.id == 43).unwrap();
+    assert!(!image_row.html && image_row.thumbnail.is_none());
+    assert_eq!(image_row.time, "12:34");
     writer.set_note(old.id, "迁移后").unwrap();
     assert_eq!(reader.count("迁移后", Filter::Favorites).unwrap(), 1);
 }
@@ -124,10 +125,11 @@ fn duplicate_changes_source_and_preserves_user_metadata() {
     let rows = db.list("EDITOR.EXE", Filter::All, 0).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].id, id);
-    assert_eq!(rows[0].source, "Editor.exe");
-    assert!(rows[0].favorite && rows[0].pinned);
-    assert_eq!(rows[0].note, "备注%_");
-    assert_eq!(rows[0].group_id, Some(group));
+    let kept = &rows[0];
+    assert_eq!(kept.source, "Editor.exe");
+    assert!(kept.favorite && kept.pinned);
+    assert_eq!(kept.note, "备注%_");
+    assert_eq!(kept.group_id, Some(group));
     assert!(rows.iter().all(|row| row.icon.as_ref() == Some(&icon)));
     assert_eq!(db.count("private", Filter::All).unwrap(), 0);
     assert_eq!(db.count("before", Filter::All).unwrap(), 0);
@@ -502,6 +504,42 @@ fn round_trip_and_filter_all_formats() {
 }
 
 #[test]
+fn plain_html_wrapper_becomes_text_and_real_markup_stays() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    let plain = "修改需求走审批";
+    let wrapper = format!(
+        "Version:1.0\r\n<html><body><!--StartFragment-->{plain}<!--EndFragment--></body></html>\0"
+    );
+    db.save(&Clip::Rich {
+        text: plain.into(),
+        html: wrapper.into_bytes(),
+    })
+    .unwrap();
+    let styled = format!(
+        "Version:1.0\r\n<html><body><!--StartFragment--><b>{plain}</b><!--EndFragment--></body></html>\0"
+    );
+    db.save(&Clip::Rich {
+        text: plain.into(),
+        html: styled.clone().into_bytes(),
+    })
+    .unwrap();
+    drop(db);
+    let db = dir.open(Limits::default());
+    let rows = db.list("", Filter::All, 0).unwrap();
+    assert!(rows[0].html);
+    assert!(!rows[1].html);
+    assert_eq!(db.get(rows[1].id).unwrap(), Clip::Text(plain.into()));
+    assert_eq!(
+        db.get(rows[0].id).unwrap(),
+        Clip::Rich {
+            text: plain.into(),
+            html: styled.into_bytes(),
+        }
+    );
+}
+
+#[test]
 fn duplicate_moves_to_front_without_losing_id_or_flags() {
     let dir = TempDir::new();
     let mut db = dir.open(Limits::default());
@@ -519,6 +557,7 @@ fn duplicate_moves_to_front_without_losing_id_or_flags() {
     db.save(&first).unwrap();
     db.save(&image()).unwrap();
     let rows = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows[0].id, id);
     assert!(rows[0].pinned && rows[0].favorite);
     db.toggle(id, false).unwrap();
     db.clear().unwrap();
@@ -674,6 +713,56 @@ fn byte_eviction_stops_after_enough_unprotected_rows() {
     let rows = a.list("", Filter::All, 0).unwrap();
     let labels: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(labels, ["pin", "1234", "cc"]);
+}
+
+#[test]
+fn clearing_a_list_does_not_remove_other_lists() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    db.save(&Clip::Text("全部".into())).unwrap();
+    db.save(&Clip::Text("收藏".into())).unwrap();
+    let favorite = db.list("", Filter::All, 0).unwrap()[0].id;
+    db.toggle(favorite, false).unwrap();
+    db.clear_filter(Filter::Favorites).unwrap();
+    let rows = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].favorite);
+    db.clear_filter(Filter::All).unwrap();
+    assert_eq!(db.count("", Filter::All).unwrap(), 0);
+}
+
+#[test]
+fn pins_stay_in_place_and_belong_to_one_list() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    db.save(&Clip::Text("旧".into())).unwrap();
+    db.save(&Clip::Text("新".into())).unwrap();
+    let rows = db.list("", Filter::All, 0).unwrap();
+    let (newer, older) = (rows[0].id, rows[1].id);
+    db.toggle(older, false).unwrap();
+    db.toggle_scoped(older, true, Filter::Favorites).unwrap();
+    let all = db.list("", Filter::All, 0).unwrap();
+    assert_eq!((all[0].id, all[1].id), (newer, older));
+    assert!(!all.iter().any(|row| row.pinned));
+    let favorites = db.list("", Filter::Favorites, 0).unwrap();
+    assert_eq!(favorites.len(), 1);
+    assert!(favorites[0].pinned);
+    let group = db.create_group("常用").unwrap();
+    db.assign(older, Some(group)).unwrap();
+    db.toggle_scoped(older, true, Filter::Group(group)).unwrap();
+    assert!(db.list("", Filter::Group(group), 0).unwrap()[0].pinned);
+    assert!(!db.list("", Filter::All, 0).unwrap()[1].pinned);
+    db.toggle_scoped(older, true, Filter::All).unwrap();
+    let pinned = db.list("", Filter::All, 0).unwrap();
+    assert_eq!(pinned[0].id, older);
+    assert!(pinned[0].pinned && !pinned[1].pinned);
+    db.toggle_scoped(older, true, Filter::All).unwrap();
+    let restored = db.list("", Filter::All, 0).unwrap();
+    assert_eq!((restored[0].id, restored[1].id), (newer, older));
+    assert!(restored.iter().all(|row| !row.pinned));
+    db.toggle_scoped(older, true, Filter::Favorites).unwrap();
+    assert!(!db.list("", Filter::Favorites, 0).unwrap()[0].pinned);
+    assert!(db.list("", Filter::Group(group), 0).unwrap()[0].pinned);
 }
 
 #[test]

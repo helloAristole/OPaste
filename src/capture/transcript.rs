@@ -447,7 +447,8 @@ fn ends_with_ascii_alnum(text: &str) -> bool {
 pub(super) fn place(selection: Area, screen: Area, dpi: i32) -> Area {
     let dpi = dpi.max(1);
     let gap = (12 * dpi / 96).max(8);
-    let width = (320 * dpi / 96).clamp(220, (screen.width() - 16).max(1));
+    let max_width = (screen.width() - 16).max(220);
+    let width = (320 * dpi / 96).clamp(220, max_width);
     let preferred = selection.height().max(220 * dpi / 96);
     let height = preferred.min((screen.height() - 16).max(1));
     let mut left = selection.right + gap;
@@ -457,9 +458,9 @@ pub(super) fn place(selection: Area, screen: Area, dpi: i32) -> Area {
     if left < screen.left {
         left = (screen.right - width - 8).max(screen.left);
     }
-    let top = selection
-        .top
-        .clamp(screen.top + 8, (screen.bottom - height).max(screen.top));
+    let top_min = screen.top + 8;
+    let top_max = (screen.bottom - height).max(top_min);
+    let top = selection.top.clamp(top_min, top_max);
     let bottom = (top + height).min(screen.bottom - 8).max(top + 1);
     let right = (left + width).min(screen.right - 8).max(left + 1);
     Area::new(left, top, right, bottom)

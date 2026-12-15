@@ -190,9 +190,9 @@ fn read_content(clipboard: &Clipboard) -> Result<Option<Clip>, String> {
         if !text.is_empty() {
             let format = register("HTML Format")?;
             if available(format) {
-                // HTML 是可选附加格式，损坏或超限时保留可用的纯文本。
-                if let Ok(html) =
-                    clipboard.decode(format, |data| formats::normalize_html(data, &text))
+                // HTML 是可选附加格式。损坏、超限或只是纯文本外壳时，保留纯文本。
+                if let Ok(Some(html)) =
+                    clipboard.decode(format, |data| formats::formatted_html(data, &text))
                 {
                     return Ok(Some(Clip::Rich { text, html }));
                 }
@@ -269,7 +269,9 @@ pub fn write(hwnd: HWND, clip: &Clip) -> Result<(), String> {
         }
         Clip::Rich { text, html } => {
             let html = formats::normalize_html(html, text)?;
-            pending.push(PendingFormat::new(register("HTML Format")?, &html)?);
+            if opaste::html_has_formatting(&html) {
+                pending.push(PendingFormat::new(register("HTML Format")?, &html)?);
+            }
             pending.push(PendingFormat::new(
                 CF_UNICODETEXT.into(),
                 &formats::encode_text(text)?,

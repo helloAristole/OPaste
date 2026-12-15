@@ -79,7 +79,7 @@ pub fn show_at(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<(), 
         }
         if matches!(pin.content, Content::Picture(_)) {
             pin.glow.attach(hwnd);
-            pin.glow.sync(hwnd, pin.opacity.get());
+            pin.glow.sync(hwnd, pin.opacity.get(), glow_edge(&pin));
             if auto_ocr {
                 SetTimer(hwnd, DETECT, 70, None);
             }
@@ -557,6 +557,14 @@ unsafe fn paint(hwnd: HWND, pin: &Pin) {
     EndPaint(hwnd, &ps);
 }
 
+fn glow_edge(pin: &Pin) -> u8 {
+    let Content::Picture(picture) = &pin.content else {
+        return 160;
+    };
+    let image = picture.display.borrow();
+    glow::edge_luminance(image.width, image.height, &image.pixels)
+}
+
 unsafe fn opacity(hwnd: HWND, pin: &Pin, percent: i32) {
     let percent = percent.clamp(20, 100);
     let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -570,7 +578,7 @@ unsafe fn opacity(hwnd: HWND, pin: &Pin, percent: i32) {
         SetLayeredWindowAttributes(hwnd, 0, (percent * 255 / 100) as u8, LWA_ALPHA);
     }
     pin.opacity.set(percent);
-    pin.glow.sync(hwnd, percent);
+    pin.glow.sync(hwnd, percent, glow_edge(pin));
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -769,7 +777,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_WINDOWPOSCHANGED => {
             let result = DefWindowProcW(hwnd, msg, wp, lp);
             if !pin.closed.get() {
-                pin.glow.sync(hwnd, pin.opacity.get());
+                pin.glow.sync(hwnd, pin.opacity.get(), glow_edge(&pin));
             }
             return result;
         }

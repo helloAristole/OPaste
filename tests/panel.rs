@@ -121,6 +121,37 @@ fn pinning_suppresses_auto_dismiss_but_not_close() {
 }
 
 #[test]
+fn deleting_requires_explicit_confirmation_for_the_same_record() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    database(|db| {
+        db.save(&Clip::Text("待确认".into())).unwrap();
+        let id = db.list("", Filter::All, 0).unwrap()[0].id;
+        let mut window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+        window.simulate_delete(db, id);
+        assert_eq!(db.count("", Filter::All).unwrap(), 2);
+    });
+}
+
+#[test]
+fn reopening_the_panel_returns_to_favorites() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    let dir = std::env::temp_dir().join(format!("opaste-filter-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    panel::load_panel_size(&dir);
+    std::fs::write(dir.join("panel-filter.txt"), "favorites\n").unwrap();
+    database(|db| {
+        db.save(&Clip::Text("常用".into())).unwrap();
+        let id = db.list("", Filter::All, 0).unwrap()[0].id;
+        db.toggle(id, false).unwrap();
+        let window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+        assert_eq!(window.current_filter(), Filter::Favorites);
+        drop(window);
+    });
+    panel::clear_panel_size();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn note_survives_panel_deactivation_and_capture_refresh() {
     let _guard = PANEL_WINDOW.lock().unwrap();
     database(|db| {

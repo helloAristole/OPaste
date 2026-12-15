@@ -58,6 +58,13 @@ pub struct Options<'a> {
     pub windows_only: bool,
     pub show_lens: bool,
     pub arrow_size: &'a mut i32,
+    pub text_size: &'a mut i32,
+    pub line_size: &'a mut i32,
+}
+
+struct TextRequest {
+    point: Point,
+    existing: Option<usize>,
 }
 
 struct Session {
@@ -68,7 +75,7 @@ struct Session {
     level: Cell<usize>,
     windows_only: Cell<bool>,
     show_lens: bool,
-    text_at: Cell<Option<Point>>,
+    text_at: Cell<Option<TextRequest>>,
     transcript: RefCell<transcript::Transcript>,
     dpi: i32,
     destroyed: Cell<bool>,
@@ -198,6 +205,8 @@ unsafe fn open(options: Options<'_>) -> Result<Option<Output>, String> {
     };
     let mut editor = Editor::new(width, height);
     editor.arrow_size = *options.arrow_size;
+    editor.text_size = *options.text_size;
+    editor.weight = *options.line_size;
     let mut monitors = Vec::<RECT>::new();
     EnumDisplayMonitors(
         null_mut(),
@@ -247,6 +256,8 @@ unsafe fn open(options: Options<'_>) -> Result<Option<Output>, String> {
     let result = pump(hwnd, &session);
     // 在复制、贴图、保存和取消各自退出前，一次性取回最后确认的粗细。
     *options.arrow_size = session.editor.borrow().arrow_size;
+    *options.text_size = session.editor.borrow().text_size;
+    *options.line_size = session.editor.borrow().weight;
     if !session.destroyed.get() {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if result.is_ok() && session.editor.borrow().result == Some(Action::Stick) {
@@ -294,6 +305,25 @@ unsafe fn open(options: Options<'_>) -> Result<Option<Output>, String> {
     session.frame.finish(&editor)
 }
 
+/// 编辑文字时点颜色或字号，改的是这一段，输入框不关掉。
+fn adjust_text_style(session: &Session, point: Point) -> bool {
+    let editor = session.editor.borrow();
+    if !session.toolbar.contains(&editor, point) {
+        return false;
+    }
+    let action = session.toolbar.hit_test(&editor, point);
+    drop(editor);
+    match action {
+        Some(action @ (Action::Color(_) | Action::Weight(_))) => {
+            session.editor.borrow_mut().apply(action);
+            true
+        }
+        // 点在样式条空白处不要结束输入。其它按钮仍按原来的方式收起文字。
+        None => true,
+        Some(_) => false,
+    }
+}
+
 fn start_ocr(hwnd: HWND, session: &Session) {
     let image = {
         let mut editor = session.editor.borrow_mut();
@@ -315,12 +345,36 @@ unsafe fn pump(hwnd: HWND, session: &Session) -> Result<(), String> {
         if session.paint_failed.get() {
             return Err("无法绘制截图预览".into());
         }
-        if let Some(point) = session.text_at.take() {
+        if let Some(request) = session.text_at.take() {
             let area = session.editor.borrow().selection();
             if let Some(area) = area {
-                if let Some((anchor, value)) = text::input(hwnd, point, area, &session.editor)? {
-                    session.editor.borrow_mut().add_text(anchor, value);
+                let initial = request.existing.and_then(|index| {
+                    session
+                        .editor
+                        .borrow()
+                        .marks
+                        .get(index)
+                        .filter(|mark| mark.tool == Tool::Text)
+                        .map(|mark| mark.text.clone())
+                });
+                if let Some(index) = request.existing {
+                    session.editor.borrow_mut().use_text_style(index);
+                    session.editor.borrow_mut().editing_text = Some(index);
                 }
+                if let Some((anchor, value)) = text::input(
+                    hwnd,
+                    request.point,
+                    area,
+                    &session.editor,
+                    initial.as_deref().unwrap_or(""),
+                    |point| adjust_text_style(session, point),
+                )? {
+                    session
+                        .editor
+                        .borrow_mut()
+                        .commit_text(request.existing, anchor, value);
+                }
+                session.editor.borrow_mut().editing_text = None;
             }
             if !session.destroyed.get() {
                 InvalidateRect(hwnd, null(), 0);
@@ -352,10 +406,39 @@ unsafe fn pump(hwnd: HWND, session: &Session) -> Result<(), String> {
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                keep_sample(hwnd, session);
             }
         }
     }
     Ok(())
+}
+
+/// 取到的颜色交给剪贴板和之后的标注，冻屏窗口不关闭。
+unsafe fn keep_sample(hwnd: HWND, session: &Session) {
+    let Some(point) = session.editor.borrow_mut().sample.take() else {
+        return;
+    };
+    let mut editor = session.editor.borrow_mut();
+    match session.frame.sample_color(point) {
+        Some((text, color)) => {
+            editor.apply(Action::Color(color));
+            editor.pick_notice = Some(PickNotice {
+                point,
+                text: text.clone(),
+                ok: true,
+            });
+            drop(editor);
+            let _ = crate::clipboard::write(hwnd, &opaste::Clip::Text(text));
+        }
+        None => {
+            editor.pick_notice = Some(PickNotice {
+                point,
+                text: String::new(),
+                ok: false,
+            });
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
 }
 
 pub(super) fn can_copy_at(editor: &Editor, toolbar: &Toolbar, point: Point) -> bool {
@@ -367,12 +450,20 @@ pub(super) fn can_copy_at(editor: &Editor, toolbar: &Toolbar, point: Point) -> b
 unsafe fn update_cursor(session: &Session) {
     let editor = session.editor.borrow();
     let point = editor.cursor;
-    let cursor = if session.transcript.borrow().contains(&editor, point)
-        || session.toolbar.contains(&editor, point)
-    {
+    let over_transcript = session
+        .transcript
+        .try_borrow()
+        .is_ok_and(|transcript| transcript.contains(&editor, point));
+    let cursor = if over_transcript || session.toolbar.contains(&editor, point) {
         IDC_HAND
+    } else if editor.tool == Tool::Arrow && editor.arrow_handle(point) {
+        IDC_SIZEALL
     } else if editor.tool == Tool::Text {
-        IDC_IBEAM
+        if editor.hit_mark_index(point).is_some() {
+            IDC_SIZEALL
+        } else {
+            IDC_IBEAM
+        }
     } else if editor.tool != Tool::Select {
         IDC_CROSS
     } else {
@@ -467,6 +558,9 @@ unsafe fn key_press(session: &Session, key: u16) {
                 session.transcript.borrow_mut().close();
                 return;
             }
+            if editor.leave_picker() {
+                return;
+            }
             editor.apply(Action::Cancel);
         }
         VK_C if shift && !ctrl => editor.apply(Action::Ocr),
@@ -507,21 +601,39 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 1;
         }
         WM_PAINT => {
+            // 识别框正在创建时，父窗口会同步收到绘制消息。借不到就等这次创建结束再画。
             let list = {
                 let state = editor.borrow();
-                session.transcript.borrow().text_bounds(&state)
+                session
+                    .transcript
+                    .try_borrow()
+                    .ok()
+                    .and_then(|transcript| transcript.text_bounds(&state))
             };
-            session.transcript.borrow_mut().place_edit(list);
+            if let Ok(mut transcript) = session.transcript.try_borrow_mut() {
+                transcript.place_edit(list);
+            }
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
             let state = editor.borrow();
             if dc.is_null()
                 || !session.frame.present(dc, ps.rcPaint, &state, |buffer| {
                     session.toolbar.paint(buffer, &state, &session.frame);
-                    session.transcript.borrow_mut().paint(buffer, &state);
-                    let over_text = session.transcript.borrow().contains(&state, state.cursor);
+                    if let Ok(mut transcript) = session.transcript.try_borrow_mut() {
+                        transcript.paint(buffer, &state);
+                    }
+                    let over_text = session
+                        .transcript
+                        .try_borrow()
+                        .is_ok_and(|transcript| transcript.contains(&state, state.cursor));
                     if (session.show_lens || state.tool == Tool::Picker) && !over_text {
-                        lens::paint(buffer, &state, &session.frame, session.dpi);
+                        lens::paint(
+                            buffer,
+                            &state,
+                            &session.frame,
+                            session.dpi,
+                            session.toolbar.font,
+                        );
                     }
                 })
             {
@@ -561,8 +673,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wp as HDC;
-            SetTextColor(dc, 0x44352a);
-            SetBkColor(dc, 0xffffff);
+            // 创建识别框时会同步询问文字颜色，这时识别框正被占用，先按识别框的颜色画。
+            let annotation = match session.transcript.try_borrow() {
+                Ok(transcript) => lp as HWND != transcript.edit_handle(),
+                Err(_) => false,
+            };
+            let color = if annotation {
+                editor.borrow().color
+            } else {
+                0x44352a
+            };
+            let background = if annotation { text::PAPER } else { 0xffffff };
+            SetTextColor(dc, color);
+            SetBkColor(dc, background);
+            if annotation {
+                return text::paper_brush() as LRESULT;
+            }
             return GetStockObject(WHITE_BRUSH) as LRESULT;
         }
         WM_MOUSEWHEEL => {
@@ -579,9 +705,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             // 使用消息携带的修饰键，避免快速松开 Ctrl 时把透明度误调为线宽。
             const MK_CONTROL: usize = 0x0008;
+            let editing = editor.borrow().editing_text.is_some();
             let refresh = {
                 let mut state = editor.borrow_mut();
-                let before_style = state.styled_outline();
+                let before_style = state.wheel_outline();
                 let before_opacity = state
                     .draft
                     .as_ref()
@@ -594,7 +721,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         .set(snap::next_level(session.level.get(), levels));
                     session.highlight(&mut state);
                     let after = state.visible_area();
-                    // 尺寸文字画在外框外侧，脏区要比窗口矩形更大一圈。
+                    // 工具栏画在选区外侧，脏区要比窗口矩形更大一圈。
                     let pad = 64 * session.dpi / 96;
                     let expand = |area: Option<Area>| {
                         area.map(|area| {
@@ -620,22 +747,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         .then_some((before, after, toolbar))
                 }
             };
-            if let Some((before, after, toolbar)) = refresh {
-                for area in [before, after].into_iter().flatten() {
-                    let rect = RECT {
-                        left: area.left,
-                        top: area.top,
-                        right: area.right,
-                        bottom: area.bottom,
-                    };
-                    InvalidateRect(hwnd, &rect, 0);
+            // 输入中只改字号，画面等输入框按新尺寸一次画完。整窗重画会把字闪掉。
+            if !editing {
+                if let Some((before, after, toolbar)) = refresh {
+                    for area in [before, after].into_iter().flatten() {
+                        let rect = RECT {
+                            left: area.left,
+                            top: area.top,
+                            right: area.right,
+                            bottom: area.bottom,
+                        };
+                        InvalidateRect(hwnd, &rect, 0);
+                    }
+                    if let Some(rect) = toolbar {
+                        InvalidateRect(hwnd, &rect, 0);
+                    }
+                    // 滚轮消息可能连续到达，立刻提交这一帧，箭头粗细不用等鼠标移动。
+                    UpdateWindow(hwnd);
                 }
-                if let Some(rect) = toolbar {
-                    InvalidateRect(hwnd, &rect, 0);
-                }
-                // 滚轮消息可能连续到达，立刻提交这一帧，箭头粗细不用等鼠标移动。
-                UpdateWindow(hwnd);
             }
+            return 0;
         }
         WM_LBUTTONDBLCLK => {
             let point = Point::from_mouse(lp);
@@ -677,7 +808,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     && state.selection().is_some_and(|area| area.contains(point));
                 session.toolbar.mouse_down(&mut state, point);
                 if enter_text && state.draft.is_none() {
-                    session.text_at.set(Some(point));
+                    session.text_at.set(Some(TextRequest {
+                        point,
+                        existing: None,
+                    }));
                 }
             }
             if editor.borrow().draft.is_some() {
@@ -690,10 +824,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             return 0;
         }
         WM_LBUTTONUP => {
-            if editor.borrow().draft.is_none() {
-                return 0;
+            let point = Point::from_mouse(lp);
+            let mut state = editor.borrow_mut();
+            state.drag(point);
+            if let Some(index) = state.unmoved_text() {
+                state.cancel_drag();
+                let origin = state
+                    .marks
+                    .get(index)
+                    .map(|mark| mark.start)
+                    .unwrap_or(point);
+                session.text_at.set(Some(TextRequest {
+                    point: origin,
+                    existing: Some(index),
+                }));
+            } else if state.draft.is_some() {
+                state.end(point);
             }
-            editor.borrow_mut().end(Point::from_mouse(lp));
+            drop(state);
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }

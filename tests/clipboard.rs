@@ -153,6 +153,26 @@ fn html_respects_document_and_selection_boundaries() {
         normalize_html(source.as_bytes(), "hello").unwrap(),
         html_format("hello").unwrap()
     );
+    assert_eq!(
+        formatted_html(
+            html_format("修改需求走审批").unwrap().as_slice(),
+            "修改需求走审批"
+        )
+        .unwrap(),
+        None
+    );
+    assert!(formatted_html(
+        html_format("<b>修改需求</b>").unwrap().as_slice(),
+        "修改需求"
+    )
+    .unwrap()
+    .is_some());
+    assert!(!opaste::html_has_formatting(
+        &html_format("第一行<br>第二行").unwrap()
+    ));
+    assert!(opaste::html_has_formatting(
+        &html_format(r#"<a href="https://example.com">链接</a>"#).unwrap()
+    ));
 }
 
 #[test]

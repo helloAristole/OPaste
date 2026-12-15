@@ -1,5 +1,5 @@
 //! 预览和导出共用同一套标注绘制逻辑，坐标始终相对冻屏原图。
-use windows_sys::Win32::Foundation::{POINT, RECT};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
 
 use super::{with_saved_dc, Area, Dib, Editor, Mark, Tool};
@@ -29,21 +29,33 @@ unsafe fn with_owned_object(dc: HDC, object: HGDIOBJ, draw: impl FnOnce() -> boo
     DeleteObject(object) != 0 && restored && ok
 }
 
-pub(super) unsafe fn draw(dc: HDC, area: Area, editor: &Editor, source: &Dib) -> bool {
+pub(super) unsafe fn draw(buffer: &Dib, area: Area, editor: &Editor, source: &Dib) -> bool {
+    let dc = buffer.dc;
     if editor.marks.is_empty() && editor.draft.is_none() {
         return true;
     }
     clipped(dc, area, || {
-        // 移动中的标注已从 marks 暂时移入 draft；选区草稿只参与裁剪。
-        for mark in editor.marks.iter().chain(&editor.draft) {
-            let paint = || draw_mark(dc, mark, editor.screen, source);
+        // 正在输入的文字由输入框自己画，避免和最终文字叠在一起。
+        let paint_mark = |mark: &Mark| {
+            let paint = || draw_mark(buffer, mark, editor.screen, source);
             // 马赛克始终直接覆盖背景，不允许参与透明混合。
-            let ok = if mark.tool.has_style() && mark.opacity < 100 {
+            if mark.tool.has_style() && mark.tool != Tool::Arrow && mark.opacity < 100 {
                 draw_translucent(dc, mark, editor.screen, paint)
             } else {
                 paint()
-            };
-            if !ok {
+            }
+        };
+        for (index, mark) in editor.marks.iter().enumerate() {
+            if editor.editing_text == Some(index) {
+                continue;
+            }
+            if !paint_mark(mark) {
+                return false;
+            }
+        }
+        // 移动中的标注已从 marks 暂时移入 draft。
+        if let Some(mark) = &editor.draft {
+            if !paint_mark(mark) {
                 return false;
             }
         }
@@ -66,7 +78,6 @@ unsafe fn draw_translucent(dc: HDC, mark: &Mark, screen: Area, paint: impl Fn() 
             0
         }
         Tool::Number => mark.number_radius(),
-        Tool::Arrow => 5 + mark.weight * 2,
         _ => mark.weight / 2 + 1,
     };
     let left = (bounds.left - pad).max(clip.left);
@@ -211,13 +222,14 @@ unsafe fn draw_mosaic(dc: HDC, mark: &Mark, screen: Area, source: &Dib) -> bool 
     })
 }
 
-unsafe fn draw_mark(dc: HDC, mark: &Mark, screen: Area, source: &Dib) -> bool {
+unsafe fn draw_mark(buffer: &Dib, mark: &Mark, screen: Area, source: &Dib) -> bool {
+    let dc = buffer.dc;
     let area = Area::between(mark.start, mark.end);
     match mark.tool {
         Tool::Select | Tool::Picker => true,
         Tool::Mosaic => draw_mosaic(dc, mark, screen, source),
         Tool::Text | Tool::Number => draw_label(dc, mark, screen),
-        Tool::Arrow => draw_arrow(dc, mark),
+        Tool::Arrow => draw_arrow(buffer, mark),
         Tool::Pen if mark.path.len() < 2 => {
             let r = mark.weight / 2;
             let p = mark.start;
@@ -255,7 +267,7 @@ unsafe fn solid_fill(dc: HDC, color: u32) -> bool {
         && SetDCBrushColor(dc, color) != CLR_INVALID
 }
 
-unsafe fn draw_arrow(dc: HDC, mark: &Mark) -> bool {
+unsafe fn draw_arrow(buffer: &Dib, mark: &Mark) -> bool {
     let (a, b) = (mark.start, mark.end);
     let dx = f64::from(b.x - a.x);
     let dy = f64::from(b.y - a.y);
@@ -263,14 +275,15 @@ unsafe fn draw_arrow(dc: HDC, mark: &Mark) -> bool {
     if length == 0.0 {
         return true;
     }
-    if !solid_fill(dc, mark.color) {
-        return false;
-    }
     // 沿箭身和垂直方向定位顶点，短箭头等比缩短箭头尖部，保留两侧内凹。
     let (ux, uy) = (dx / length, dy / length);
-    let point = |back: f64, side: f64| POINT {
-        x: (f64::from(b.x) - ux * back - uy * side).round() as i32,
-        y: (f64::from(b.y) - uy * back + ux * side).round() as i32,
+    // 奇数线宽对齐像素中心，偶数线宽对齐像素边界；斜线保留亚像素坐标。
+    let offset = f64::from(mark.weight % 2) * 0.5;
+    let point = |back: f64, side: f64| {
+        (
+            f64::from(b.x) + offset - ux * back - uy * side,
+            f64::from(b.y) + offset - uy * back + ux * side,
+        )
     };
     let half = f64::from(mark.weight) / 2.0;
     let head = (8.0 + 6.0 * half).min(length * 0.65);
@@ -284,7 +297,92 @@ unsafe fn draw_arrow(dc: HDC, mark: &Mark) -> bool {
         point(head * 0.74, half),
         point(length, half),
     ];
-    Polygon(dc, points.as_ptr(), points.len() as i32) != 0
+    // 合成缓冲的裁剪区是选区与本次重绘矩形的交集。
+    let mut clip = RECT::default();
+    match GetClipBox(buffer.dc, &mut clip) {
+        NULLREGION => return true,
+        SIMPLEREGION => {}
+        _ => return false,
+    }
+    let mut left = buffer.width;
+    let mut right = 0;
+    let mut top = buffer.height;
+    let mut bottom = 0;
+    for (x, y) in points {
+        left = left.min(x.floor() as i32);
+        right = right.max(x.ceil() as i32);
+        top = top.min(y.floor() as i32);
+        bottom = bottom.max(y.ceil() as i32);
+    }
+    left = left.max(clip.left).max(0);
+    right = right.min(clip.right).min(buffer.width);
+    top = top.max(clip.top).max(0);
+    bottom = bottom.min(clip.bottom).min(buffer.height);
+    if left >= right || top >= bottom {
+        return true;
+    }
+    if GdiFlush() == 0 {
+        return false;
+    }
+
+    // COLORREF 低字节是红，DIB 内存的第一个字节是蓝。
+    let [red, green, blue, _] = mark.color.to_le_bytes();
+    let ink = [blue, green, red];
+    let width = (right - left) as usize;
+    let mut coverage = vec![0.0_f64; width];
+    let mut hits = Vec::with_capacity(points.len());
+    const ROWS: i32 = 8;
+    for y in top..bottom {
+        // 每行取八条水平采样线，按实际相交长度累加面积，浅斜线也不会漏边。
+        let mut first = width;
+        let mut last = 0;
+        for sub in 0..ROWS {
+            let scan = f64::from(y) + (f64::from(sub) + 0.5) / f64::from(ROWS);
+            hits.clear();
+            let (mut x0, mut y0) = points[points.len() - 1];
+            for (x1, y1) in points {
+                if (y0 > scan) != (y1 > scan) {
+                    hits.push(x0 + (x1 - x0) * (scan - y0) / (y1 - y0));
+                }
+                (x0, y0) = (x1, y1);
+            }
+            hits.sort_unstable_by(f64::total_cmp);
+            for pair in hits.chunks_exact(2) {
+                let start = pair[0].max(f64::from(left));
+                let end = pair[1].min(f64::from(right));
+                if start >= end {
+                    continue;
+                }
+                let from = start.floor() as i32;
+                let to = end.ceil() as i32;
+                first = first.min((from - left) as usize);
+                last = last.max((to - left) as usize);
+                for x in from..to {
+                    coverage[(x - left) as usize] +=
+                        end.min(f64::from(x + 1)) - start.max(f64::from(x));
+                }
+            }
+        }
+        if first >= last {
+            continue;
+        }
+        // 只写合成缓冲的当前行，借用期间不调用 GDI。透明度和覆盖率只混合一次。
+        let offset = (y as usize * buffer.width as usize + left as usize + first) * 4;
+        let row = std::slice::from_raw_parts_mut(buffer.bits.add(offset), (last - first) * 4);
+        for (pixel, area) in row.chunks_exact_mut(4).zip(&mut coverage[first..last]) {
+            let alpha = (*area * f64::from(mark.opacity) / (100.0 * f64::from(ROWS))).min(1.0);
+            *area = 0.0;
+            if alpha == 1.0 {
+                pixel[..3].copy_from_slice(&ink);
+            } else {
+                for channel in 0..3 {
+                    let bg = f64::from(pixel[channel]);
+                    pixel[channel] = (bg + (f64::from(ink[channel]) - bg) * alpha).round() as u8;
+                }
+            }
+        }
+    }
+    true
 }
 
 unsafe fn draw_label(dc: HDC, mark: &Mark, screen: Area) -> bool {
@@ -297,7 +395,12 @@ unsafe fn draw_label(dc: HDC, mark: &Mark, screen: Area) -> bool {
         bottom: p.y + size,
     };
     let mut color = mark.color;
-    let mut flags = DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER;
+    let mut flags = DT_NOPREFIX | DT_TOP;
+    if mark.tool == Tool::Text {
+        rect.bottom = screen.bottom;
+    } else {
+        flags |= DT_SINGLELINE | DT_VCENTER;
+    }
     let mut weight = FW_MEDIUM;
     if mark.tool == Tool::Number {
         let r = mark.number_radius();
@@ -321,7 +424,7 @@ unsafe fn draw_label(dc: HDC, mark: &Mark, screen: Area) -> bool {
             0xffffff
         };
         size = size.min(3 * r / mark.text.len().max(1) as i32).max(1);
-        flags |= DT_CENTER;
+        flags = DT_SINGLELINE | DT_NOPREFIX | DT_VCENTER | DT_CENTER;
         weight = FW_BOLD;
     }
     if RectVisible(dc, &rect) == 0 {

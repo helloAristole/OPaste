@@ -3,19 +3,28 @@ use super::*;
 use crate::selection::Selection;
 use opaste::{Bitmap, OcrWord};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 pub(super) struct Preview {
     pub(super) hwnd: HWND,
     pub(super) id: i64,
-    bounds: RECT,
-    image: Option<Bitmap>,
+    bounds: Cell<RECT>,
+    card: RECT,
+    pending_ocr: Option<Arc<Bitmap>>,
     state: Rc<State>,
 }
 
 struct State {
     hwnd: HWND,
-    surface: paint::Surface,
-    area: RECT,
+    surface: RefCell<paint::Surface>,
+    image: Arc<Bitmap>,
+    area: Cell<RECT>,
+    scale: Cell<f64>,
+    /// 图片左上角在客户区中的位置。放大到超出窗口时可以为负数。
+    origin: Cell<(i32, i32)>,
+    padding: i32,
+    fit_scale: f64,
+    wheel: Cell<i32>,
     original: (i32, i32),
     text: RefCell<Option<Selection>>,
     status: Cell<&'static str>,
@@ -26,7 +35,7 @@ struct State {
 impl State {
     fn begin(&self, point: POINT) -> bool {
         if let Some(text) = self.text.borrow_mut().as_mut() {
-            return text.begin(point, self.area);
+            return text.begin(point, self.area.get());
         }
         // 识别尚未返回时也接收第一次拖选，结果到达后按原来的起止点补上高亮。
         self.pending_drag.set(Some((point, point)));
@@ -35,7 +44,7 @@ impl State {
 
     fn drag(&self, point: POINT) {
         if let Some(text) = self.text.borrow_mut().as_mut() {
-            text.drag(point, self.area);
+            text.drag(point, self.area.get());
         } else if let Some((anchor, _)) = self.pending_drag.get() {
             self.pending_drag.set(Some((anchor, point)));
         }
@@ -48,12 +57,190 @@ impl State {
             "拖选文字，或按 Ctrl + A 全选"
         });
         let mut text = Selection::new(words, self.original);
+        let area = self.area.get();
         if let Some((start, end)) = self.pending_drag.take() {
-            if text.begin(start, self.area) {
-                text.drag(end, self.area);
+            if text.begin(start, area) {
+                text.drag(end, area);
             }
         }
         self.text.replace(Some(text));
+    }
+
+    fn zoom(&self, delta: i16, screen: POINT) -> Option<RECT> {
+        if self.hwnd.is_null() {
+            return None;
+        }
+        let mut pending = self.wheel.get() + i32::from(delta);
+        let steps = pending / 120;
+        pending %= 120;
+        self.wheel.set(pending);
+        if steps == 0 {
+            return None;
+        }
+        unsafe {
+            let mut window = RECT::default();
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(self.hwnd, &mut window) == 0
+                || GetMonitorInfoW(
+                    MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+                    &mut info,
+                ) == 0
+            {
+                return None;
+            }
+            let old_scale = self.scale.get();
+            let origin = self.origin.get();
+            let image_screen = (window.left + origin.0, window.top + origin.1);
+            let source = (
+                ((screen.x - image_screen.0) as f64 / old_scale).clamp(0.0, self.original.0 as f64),
+                ((screen.y - image_screen.1) as f64 / old_scale).clamp(0.0, self.original.1 as f64),
+            );
+            let max_side = self.original.0.max(self.original.1).max(1) as f64;
+            let max_scale = 8.0_f64.min(12_000.0 / max_side).max(self.fit_scale);
+            let min_scale = self.fit_scale * 0.25;
+            let scale = (old_scale * 1.1_f64.powi(steps)).clamp(min_scale, max_scale);
+            if (scale - old_scale).abs() < 0.0001 {
+                return None;
+            }
+            let laid = zoom_layout(
+                scale,
+                self.original,
+                source,
+                screen,
+                info.rcWork,
+                self.padding,
+            );
+            let width = laid.window.right - laid.window.left;
+            let height = laid.window.bottom - laid.window.top;
+            // 窗口达到工作区上限后只更新像素。移动窗口可能重入绘制，不能跨调用借用缓冲区。
+            let resize = {
+                let surface = self.surface.borrow();
+                surface.width != width || surface.height != height
+            };
+            let replacement = if resize {
+                Some(paint::Surface::blank(width, height).ok()?)
+            } else {
+                None
+            };
+            if SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                laid.window.left,
+                laid.window.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            ) == 0
+            {
+                return None;
+            }
+            if let Some(surface) = replacement {
+                self.surface.replace(surface);
+            }
+            paint_preview(
+                &mut self.surface.borrow_mut(),
+                &self.image,
+                laid.origin,
+                laid.shown,
+            );
+            self.scale.set(scale);
+            self.origin.set(laid.origin);
+            self.area.set(RECT {
+                left: laid.origin.0,
+                top: laid.origin.1,
+                right: laid.origin.0 + laid.shown.0,
+                bottom: laid.origin.1 + laid.shown.1,
+            });
+            InvalidateRect(self.hwnd, null(), 0);
+            Some(laid.window)
+        }
+    }
+}
+
+struct ZoomLayout {
+    window: RECT,
+    origin: (i32, i32),
+    shown: (i32, i32),
+}
+
+/// 以鼠标下的原图像素为锚点缩放。图片放得下时窗口跟着变，放不下时停在工作区内平移。
+fn zoom_layout(
+    scale: f64,
+    image: (i32, i32),
+    anchor_source: (f64, f64),
+    anchor_screen: POINT,
+    work: RECT,
+    padding: i32,
+) -> ZoomLayout {
+    let shown = (
+        ((image.0 as f64) * scale).round().max(1.0) as i32,
+        ((image.1 as f64) * scale).round().max(1.0) as i32,
+    );
+    let mut image_x = anchor_screen.x - (anchor_source.0 * scale).round() as i32;
+    let mut image_y = anchor_screen.y - (anchor_source.1 * scale).round() as i32;
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let fits_w = shown.0 + 2 * padding <= work_w;
+    let fits_h = shown.1 + 2 * padding <= work_h;
+    let win_w = if fits_w {
+        shown.0 + 2 * padding
+    } else {
+        work_w
+    };
+    let win_h = if fits_h {
+        shown.1 + 2 * padding
+    } else {
+        work_h
+    };
+    let mut win_x = if fits_w { image_x - padding } else { work.left };
+    let mut win_y = if fits_h { image_y - padding } else { work.top };
+    win_x = win_x.clamp(work.left, work.right - win_w);
+    win_y = win_y.clamp(work.top, work.bottom - win_h);
+    if !fits_w {
+        let start = win_x + padding;
+        let end = win_x + win_w - padding - shown.0;
+        image_x = image_x.clamp(end.min(start), start.max(end));
+    } else {
+        image_x = win_x + padding;
+    }
+    if !fits_h {
+        let start = win_y + padding;
+        let end = win_y + win_h - padding - shown.1;
+        image_y = image_y.clamp(end.min(start), start.max(end));
+    } else {
+        image_y = win_y + padding;
+    }
+    ZoomLayout {
+        window: RECT {
+            left: win_x,
+            top: win_y,
+            right: win_x + win_w,
+            bottom: win_y + win_h,
+        },
+        origin: (image_x - win_x, image_y - win_y),
+        shown,
+    }
+}
+
+fn paint_preview(
+    surface: &mut paint::Surface,
+    image: &Bitmap,
+    origin: (i32, i32),
+    shown: (i32, i32),
+) {
+    unsafe {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: surface.width,
+            bottom: surface.height,
+        };
+        FillRect(surface.dc, &bounds, GetStockObject(WHITE_BRUSH));
+        paint::paint_scaled_image(surface.dc, image, origin, shown.0, shown.1);
+        GdiFlush();
     }
 }
 
@@ -96,7 +283,7 @@ impl Drop for Preview {
     }
 }
 
-fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -> (RECT, i32) {
+fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -> (RECT, i32, f64) {
     let px = |n| (n * dpi + 48) / 96;
     let gap = px(10);
     let padding = px(6);
@@ -127,7 +314,11 @@ fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -
     } else {
         space.left
     };
-    (fit(work, x, cursor.y - height / 2, width, height), padding)
+    (
+        fit(work, x, cursor.y - height / 2, width, height),
+        padding,
+        scale,
+    )
 }
 
 // 横向留出从卡片走到预览的通道，即使慢慢移动也不会在两窗之间关闭。
@@ -141,8 +332,9 @@ fn hover_area(mut bounds: RECT, card: RECT) -> RECT {
 }
 
 impl Preview {
-    pub(super) fn request(&mut self) -> Option<(PreviewTarget, Bitmap)> {
-        let image = self.image.take()?;
+    pub(super) fn request(&mut self) -> Option<(PreviewTarget, Arc<Bitmap>)> {
+        // 每次打开预览只提交一次，识别失败或无文字时也不自动重试。
+        let image = self.pending_ocr.take()?;
         Some((PreviewTarget(Rc::downgrade(&self.state)), image))
     }
 
@@ -170,9 +362,27 @@ impl Preview {
     }
 
     pub(super) fn contains(&self, point: POINT) -> bool {
-        let r = self.bounds;
+        let r = self.bounds.get();
         self.state.dragging.get()
             || (point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom)
+    }
+
+    /// 鼠标是否在预览窗口本身上。缩放只响应这里，不把卡片和预览之间的空隙算进去。
+    pub(super) fn covers(&self, point: POINT) -> bool {
+        unsafe {
+            let mut window = RECT::default();
+            GetWindowRect(self.hwnd, &mut window) != 0
+                && point.x >= window.left
+                && point.x < window.right
+                && point.y >= window.top
+                && point.y < window.bottom
+        }
+    }
+
+    pub(super) fn zoom(&self, delta: i16, screen: POINT) {
+        if let Some(window) = self.state.zoom(delta, screen) {
+            self.bounds.set(hover_area(window, self.card));
+        }
     }
 
     pub(super) fn show(
@@ -199,9 +409,10 @@ impl Preview {
             let dpi = GetDpiForWindow(owner).max(96) as i32;
             card.left += panel.left;
             card.right += panel.left;
-            let (r, padding) = placement(panel, info.rcWork, cursor, &image, dpi);
+            let (r, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
             let width = r.right - r.left;
             let height = r.bottom - r.top;
+            let original = (image.width as i32, image.height as i32);
             let surface = paint::Surface::preview(&image, width, height, padding)?;
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
@@ -232,14 +443,20 @@ impl Preview {
             }
             let state = Rc::new(State {
                 hwnd,
-                surface,
-                area: RECT {
+                surface: RefCell::new(surface),
+                image: Arc::new(image),
+                area: Cell::new(RECT {
                     left: padding,
                     top: padding,
                     right: width - padding,
                     bottom: height - padding,
-                },
-                original: (image.width as i32, image.height as i32),
+                }),
+                scale: Cell::new(fit_scale),
+                origin: Cell::new((padding, padding)),
+                padding,
+                fit_scale,
+                wheel: Cell::new(0),
+                original,
                 text: RefCell::new(None),
                 status: Cell::new("正在本机识别文字…"),
                 dragging: Cell::new(false),
@@ -250,8 +467,9 @@ impl Preview {
             let preview = Self {
                 hwnd,
                 id,
-                bounds: hover_area(r, card),
-                image: Some(image),
+                bounds: Cell::new(hover_area(r, card)),
+                card,
+                pending_ocr: Some(Arc::clone(&state.image)),
                 state,
             };
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -279,7 +497,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 .text
                 .borrow()
                 .as_ref()
-                .is_some_and(|text| text.hit(cursor, state.area));
+                .is_some_and(|text| text.hit(cursor, state.area.get()));
             SetCursor(LoadCursorW(
                 null_mut(),
                 if on_text { IDC_IBEAM } else { IDC_ARROW },
@@ -309,12 +527,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             state.dragging.set(false);
             0
         }
+        WM_MOUSEWHEEL => {
+            let screen = POINT {
+                x: lp as i16 as i32,
+                y: (lp >> 16) as i16 as i32,
+            };
+            state.zoom((wp >> 16) as i16, screen);
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_CLOSE => 0,
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            let src = state.surface.dc;
+            let src = state.surface.borrow().dc;
             let r = ps.rcPaint;
             if !src.is_null() {
                 BitBlt(
@@ -329,7 +555,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     SRCCOPY,
                 );
                 if let Some(text) = state.text.borrow().as_ref() {
-                    text.paint(dc, state.area);
+                    text.paint(dc, state.area.get());
                 }
             }
             EndPaint(hwnd, &ps);
@@ -343,28 +569,56 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 mod tests {
     use super::*;
 
-    #[test]
-    fn preview_selects_only_dragged_words_before_and_after_recognition() {
+    fn preview_state() -> Rc<State> {
         let image = Bitmap {
             width: 200,
             height: 100,
             pixels: vec![255; 200 * 100 * 4],
         };
-        let state = Rc::new(State {
+        Rc::new(State {
             hwnd: null_mut(),
-            surface: paint::Surface::preview(&image, 112, 62, 6).unwrap(),
-            area: RECT {
+            surface: RefCell::new(paint::Surface::preview(&image, 112, 62, 6).unwrap()),
+            image: Arc::new(image),
+            area: Cell::new(RECT {
                 left: 6,
                 top: 6,
                 right: 106,
                 bottom: 56,
-            },
+            }),
+            scale: Cell::new(0.5),
+            origin: Cell::new((6, 6)),
+            padding: 6,
+            fit_scale: 0.5,
+            wheel: Cell::new(0),
             original: (200, 100),
             text: RefCell::new(None),
             status: Cell::new("正在本机识别文字…"),
             dragging: Cell::new(false),
             pending_drag: Cell::new(None),
-        });
+        })
+    }
+
+    #[test]
+    fn preview_shares_pixels_and_submits_once_even_after_cancellation() {
+        let state = preview_state();
+        let mut preview = Preview {
+            hwnd: null_mut(),
+            id: 1,
+            bounds: Cell::new(RECT::default()),
+            card: RECT::default(),
+            pending_ocr: Some(Arc::clone(&state.image)),
+            state,
+        };
+        let (target, image) = preview.request().unwrap();
+        assert!(Arc::ptr_eq(&image, &preview.state.image));
+        assert!(preview.request().is_none());
+        drop(target);
+        assert!(preview.request().is_none());
+    }
+
+    #[test]
+    fn preview_selects_only_dragged_words_before_and_after_recognition() {
+        let state = preview_state();
         let target = PreviewTarget(Rc::downgrade(&state));
         let word = |left, text: &str| OcrWord {
             line: 0,
@@ -428,6 +682,45 @@ mod tests {
     }
 
     #[test]
+    fn wheel_zoom_keeps_the_pixel_under_the_cursor() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1200,
+            bottom: 900,
+        };
+        let image = (400, 200);
+        let anchor = POINT { x: 500, y: 400 };
+        let source = (200.0, 100.0);
+        let fitted = zoom_layout(1.0, image, source, anchor, work, 6);
+        assert_eq!(fitted.shown, (400, 200));
+        assert_eq!(fitted.origin, (6, 6));
+        let pixel = (
+            fitted.window.left + fitted.origin.0 + (source.0 as i32),
+            fitted.window.top + fitted.origin.1 + (source.1 as i32),
+        );
+        assert_eq!(pixel, (anchor.x, anchor.y));
+        let closer = zoom_layout(2.0, image, source, anchor, work, 6);
+        let pixel = (
+            closer.window.left + closer.origin.0 + (source.0 * 2.0).round() as i32,
+            closer.window.top + closer.origin.1 + (source.1 * 2.0).round() as i32,
+        );
+        assert_eq!(pixel, (anchor.x, anchor.y));
+        assert!(closer.shown.0 > fitted.shown.0);
+        let wide = zoom_layout(8.0, (2000, 1000), (1000.0, 500.0), anchor, work, 6);
+        assert_eq!(
+            (
+                wide.window.left,
+                wide.window.top,
+                wide.window.right,
+                wide.window.bottom
+            ),
+            (work.left, work.top, work.right, work.bottom)
+        );
+        assert!(wide.origin.0 <= 6 && wide.origin.1 <= 6);
+    }
+
+    #[test]
     fn preview_fits_on_either_side_and_avoids_the_cursor_when_panel_is_full_width() {
         let work = RECT {
             left: -1600,
@@ -450,7 +743,7 @@ mod tests {
                 x: left + 120,
                 y: 780,
             };
-            let (r, pad) = placement(panel, work, cursor, &image, 144);
+            let (r, pad, _) = placement(panel, work, cursor, &image, 144);
             assert!(r.left >= work.left && r.right <= work.right);
             assert!(r.top >= work.top && r.bottom <= work.bottom);
             assert!(cursor.x < r.left || cursor.x >= r.right);

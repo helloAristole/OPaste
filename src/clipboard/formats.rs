@@ -112,6 +112,16 @@ pub(crate) fn normalize_html(data: &[u8], text: &str) -> Result<Vec<u8>, String>
     Ok(html)
 }
 
+/// 能解析但没有实际格式时返回空，调用方按纯文本保存。
+pub(crate) fn formatted_html(data: &[u8], text: &str) -> Result<Option<Vec<u8>>, String> {
+    let html = normalize_html(data, text)?;
+    if opaste::html_has_formatting(&html) {
+        Ok(Some(html))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) fn encode_files(paths: &[String]) -> Result<Vec<u8>, String> {
     if paths.is_empty() || paths.len() > MAX_FILES {
         return Err("文件列表为空或数量过多".into());

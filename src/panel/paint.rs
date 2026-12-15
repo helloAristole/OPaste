@@ -116,11 +116,15 @@ pub(super) struct Surface {
     pub(super) dc: HDC,
     bitmap: HBITMAP,
     bits: *mut u32,
-    width: i32,
-    height: i32,
+    pub(super) width: i32,
+    pub(super) height: i32,
 }
 
 impl Surface {
+    pub(super) fn blank(width: i32, height: i32) -> Result<Self, String> {
+        Self::new(width, height)
+    }
+
     // 预览窗口只保留按屏幕尺寸缩放后的画面，原图在绘制完成后即可释放。
     pub(super) fn preview(
         bitmap: &Bitmap,
@@ -337,35 +341,28 @@ impl Paint {
     fn time_rect(&self, card: RECT, view: &View, i: usize) -> RECT {
         let right = card.right - self.px(12);
         let width = if view.rows[i].time.len() <= 5 { 50 } else { 96 };
-        let mut left = right - self.px(width);
-        if view.hover.row() == Some(i) {
-            // 极窄窗口优先给类型和四个操作留位，日期在剩余空间内省略。
-            left = left.max(card.left + self.px(90) + 4 * self.px(28));
-        }
+        // 四个图标始终占位，窄卡片里优先保住图标，时间省略。
+        let reserved = self.px(28) * 4 + self.px(8);
+        let left = (right - self.px(width)).max(card.left + self.px(84) + reserved);
         rect(
-            left,
+            left.min(right - 1),
             card.top + self.px(HEADER_TOP),
-            right - left,
+            (right - left).max(1),
             self.px(26),
         )
     }
 
+    /// 复制、删除、收藏、置顶都固定在时间左侧，不随鼠标出现或消失。
     fn actions(&self, card: RECT, view: &View, i: usize) -> [(Hit, RECT); 4] {
         let size = self.px(28);
         let right = self.time_rect(card, view, i).left - self.px(4);
-        let button = |n| {
-            rect(
-                right - n * size,
-                card.top + self.px(HEADER_TOP - 1),
-                size,
-                size,
-            )
-        };
+        let top = card.top + self.px(HEADER_TOP - 1);
+        let button = |n| rect(right - n * size, top, size, size);
         [
             (Hit::Copy(i), button(4)),
-            (Hit::Favorite(i), button(3)),
-            (Hit::Pin(i), button(2)),
-            (Hit::Delete(i), button(1)),
+            (Hit::Delete(i), button(3)),
+            (Hit::Favorite(i), button(2)),
+            (Hit::Pin(i), button(1)),
         ]
     }
 
@@ -409,10 +406,87 @@ impl Paint {
         ])
     }
 
+    pub(super) fn restore_hover(&self, view: &mut View, x: i32, y: i32) {
+        // 刷新可能改变行顺序。先确定鼠标下的新卡片，再命中该卡片的操作按钮。
+        view.hover = self.hit(view, x, y);
+        if matches!(view.hover, Hit::Row(_)) {
+            view.hover = self.hit(view, x, y);
+        }
+    }
+
+    fn delete_buttons(&self, card: RECT) -> [(Hit, RECT); 2] {
+        let p = |n| self.px(n);
+        let y = card.bottom - p(40);
+        [
+            (
+                Hit::CancelDelete,
+                rect(card.right - p(148), y, p(64), p(30)),
+            ),
+            (
+                Hit::ConfirmDelete,
+                rect(card.right - p(76), y, p(64), p(30)),
+            ),
+        ]
+    }
+
+    fn more_button(&self) -> RECT {
+        self.buttons
+            .iter()
+            .find(|(hit, _)| *hit == Hit::More)
+            .map(|(_, area)| *area)
+            .unwrap_or(RECT::default())
+    }
+
+    /// 菜单贴在「更多」按钮下方，右边缘对齐，避免挡住搜索框。
+    pub(super) fn more_menu(&self, view: &View) -> Option<RECT> {
+        if !view.more_open {
+            return None;
+        }
+        let p = |n| self.px(n);
+        let button = self.more_button();
+        let width = p(196);
+        let height = if view.more_confirm { p(118) } else { p(84) };
+        let right = button.right.min(self.surface.width - p(8));
+        let left = (right - width).max(p(8));
+        let top = button.bottom + p(6);
+        Some(rect(left, top, right - left, height))
+    }
+
+    fn more_rows(&self, menu: RECT, confirm: bool) -> [(Hit, RECT); 2] {
+        let p = |n| self.px(n);
+        if confirm {
+            let y = menu.bottom - p(40);
+            [
+                (Hit::CancelClear, rect(menu.right - p(148), y, p(64), p(30))),
+                (Hit::ConfirmClear, rect(menu.right - p(76), y, p(64), p(30))),
+            ]
+        } else {
+            let row = |n| {
+                rect(
+                    menu.left + p(6),
+                    menu.top + p(6) + n * p(36),
+                    menu.right - menu.left - p(12),
+                    p(36),
+                )
+            };
+            [(Hit::ClearRecords, row(0)), (Hit::MenuSettings, row(1))]
+        }
+    }
+
     pub fn hit(&self, view: &View, x: i32, y: i32) -> Hit {
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         if !inside(rect(0, 0, self.surface.width, self.surface.height)) {
             return Hit::Nothing;
+        }
+        if let Some(menu) = self.more_menu(view) {
+            if inside(menu) {
+                for (hit, row) in self.more_rows(menu, view.more_confirm) {
+                    if inside(row) {
+                        return hit;
+                    }
+                }
+                return Hit::Nothing;
+            }
         }
         if inside(self.search) {
             return Hit::Search;
@@ -430,12 +504,17 @@ impl Paint {
             if !inside(card) {
                 continue;
             }
-            // 进入按钮后仍属于同一行；未显示时不能误点删除。
-            if view.hover.row() == Some(i) {
-                for (hit, r) in self.actions(card, view, i) {
-                    if inside(r) {
+            if view.deleting == Some(view.rows[i].id) {
+                for (hit, button) in self.delete_buttons(card) {
+                    if inside(button) {
                         return hit;
                     }
+                }
+                return Hit::Nothing;
+            }
+            for (hit, r) in self.actions(card, view, i) {
+                if inside(r) {
+                    return hit;
                 }
             }
             return Hit::Row(i);
@@ -482,7 +561,15 @@ impl Paint {
                 Hit::Prev | Hit::Next | Hit::More => p(17),
                 _ => p(20),
             };
-            canvas.icon(area, size, Self::glyph(view, hit), color);
+            let solid = matches!(
+                (hit, view.filter, view.pinned),
+                (Hit::Filter(Filter::Favorites), Filter::Favorites, _) | (Hit::PinWindow, _, true)
+            );
+            if solid {
+                canvas.icon_solid(area, size, Self::glyph(view, hit), color);
+            } else {
+                canvas.icon(area, size, Self::glyph(view, hit), color);
+            }
         }
         if view.rows.is_empty() {
             let y = (self.list.top + self.list.bottom) / 2 - p(47);
@@ -493,7 +580,12 @@ impl Paint {
             } else {
                 Hit::Search
             };
-            canvas.icon(area, p(28), Self::glyph(view, icon), BLUE);
+            let icon = Self::glyph(view, icon);
+            if matches!(icon, Hit::Filter(Filter::Favorites)) {
+                canvas.icon_solid(area, p(28), icon, BLUE);
+            } else {
+                canvas.icon(area, p(28), icon, BLUE);
+            }
         } else if view.total > self.count {
             let height = self.list.bottom - self.list.top;
             let fraction = self.count as f64 / view.total as f64;
@@ -526,6 +618,26 @@ impl Paint {
         };
         canvas.round(card, p(13), border);
         canvas.round(inset(card, p(1)), p(12), background);
+        if view.deleting == Some(row.id) {
+            let icon = rect(card.left + p(12), card.top + p(10), p(28), p(28));
+            canvas.round(icon, p(8), 0xffeded);
+            canvas.icon(icon, p(17), Hit::Delete(i), 0xc53943);
+            for (hit, button) in self.delete_buttons(card) {
+                let focused = if matches!(view.hover, Hit::CancelDelete | Hit::ConfirmDelete) {
+                    view.hover == hit
+                } else {
+                    view.delete_focused == (hit == Hit::ConfirmDelete)
+                };
+                let color = match (hit, focused) {
+                    (Hit::ConfirmDelete, true) => 0xb42b39,
+                    (Hit::ConfirmDelete, false) => 0xcd3946,
+                    (_, true) => 0xe1ecff,
+                    (_, false) => 0xedf1f7,
+                };
+                canvas.round(button, p(8), color);
+            }
+            return;
+        }
         if !row.icon.as_ref().is_some_and(valid_image)
             && !row.source.eq_ignore_ascii_case("opaste.exe")
         {
@@ -543,23 +655,6 @@ impl Paint {
             };
             canvas.icon(area, p(19), Hit::Filter(row.kind), color);
         }
-        if !hover {
-            let mut badge = rect(
-                card.left + p(84),
-                card.top + p(HEADER_TOP + 3),
-                p(20),
-                p(20),
-            );
-            if row.favorite {
-                canvas.icon(badge, p(15), Hit::Favorite(i), GOLD);
-                badge.left += p(20);
-                badge.right += p(20);
-            }
-            if row.pinned {
-                canvas.icon(badge, p(15), Hit::Pin(i), BLUE);
-            }
-            return;
-        }
         for (hit, area) in self.actions(card, view, i) {
             let mut color = match hit {
                 Hit::Favorite(_) if row.favorite => GOLD,
@@ -571,11 +666,19 @@ impl Paint {
                     color = 0xd64145;
                     canvas.round(area, p(6), 0xffeded);
                 } else {
-                    color = BLUE;
+                    if color == META {
+                        color = BLUE;
+                    }
                     canvas.round(area, p(6), 0xe5efff);
                 }
             }
-            canvas.icon(area, p(17), hit, color);
+            let solid = matches!(hit, Hit::Favorite(_) if row.favorite)
+                || matches!(hit, Hit::Pin(_) if row.pinned);
+            if solid {
+                canvas.icon_solid(area, p(17), hit, color);
+            } else {
+                canvas.icon(area, p(17), hit, color);
+            }
         }
     }
 
@@ -600,7 +703,7 @@ impl Paint {
             Hit::AddGroup => "新建分组",
             Hit::PinWindow if view.pinned => "取消固定面板",
             Hit::PinWindow => "固定面板",
-            Hit::More => "更多与设置",
+            Hit::More => "更多",
             Hit::Copy(_) => "复制",
             Hit::Favorite(i) if view.rows.get(i).is_some_and(|row| row.favorite) => "取消收藏",
             Hit::Favorite(_) => "加入收藏",
@@ -721,10 +824,7 @@ impl Paint {
             } else {
                 match view.filter {
                     Filter::Favorites => ("还没有收藏", "点击卡片上的星标，收藏常用内容"),
-                    Filter::Group(_) => (
-                        "这个分组还是空的",
-                        "右键记录移入，或在「更多 → 分组」中指定收集",
-                    ),
+                    Filter::Group(_) => ("这个分组还是空的", "右键一条记录，可以把它移入分组"),
                     Filter::Images => ("还没有图片", "复制图片或截图后，在这里查看"),
                     Filter::Files => ("还没有文件", "复制文件后，这里会显示它的路径"),
                     _ => ("还没有复制记录", "复制一段文字试试"),
@@ -746,83 +846,179 @@ impl Paint {
                 MUTED,
                 DT_CENTER,
             );
-            return;
-        }
-        for i in self.rows(view) {
-            let row = &view.rows[i];
-            let card = self.card(i - view.first);
-            let left = card.left + p(12);
-            let right = card.right - p(12);
-            let top = card.top + p(HEADER_TOP);
-            let kind = match row.kind {
-                Filter::Images => "图片",
-                Filter::Files => "文件",
-                _ if row.html => "HTML",
-                _ => "文本",
-            };
-            if let Some(icon) = row.icon.as_ref().filter(|image| valid_image(image)) {
-                image(
+        } else {
+            for i in self.rows(view) {
+                let row = &view.rows[i];
+                let card = self.card(i - view.first);
+                let left = card.left + p(12);
+                let right = card.right - p(12);
+                let top = card.top + p(HEADER_TOP);
+                if view.deleting == Some(row.id) {
+                    SelectObject(dc, self.edit.0);
+                    text(
+                        dc,
+                        rect(left + p(36), card.top + p(10), right - left - p(36), p(28)),
+                        "删除这条记录？",
+                        INK,
+                        DT_LEFT,
+                    );
+                    SelectObject(dc, self.small.0);
+                    let summary = if row.note.is_empty() {
+                        &row.label
+                    } else {
+                        &row.note
+                    };
+                    let preview = summary.lines().next().unwrap_or_default();
+                    let preview = if preview.is_empty() {
+                        &row.time
+                    } else {
+                        preview
+                    };
+                    text(
+                        dc,
+                        rect(left, card.top + p(40), right - left, p(22)),
+                        preview,
+                        META,
+                        DT_LEFT,
+                    );
+                    let [(_, cancel), (_, delete)] = self.delete_buttons(card);
+                    text(
+                        dc,
+                        rect(
+                            left,
+                            cancel.top,
+                            cancel.left - left - p(8),
+                            cancel.bottom - cancel.top,
+                        ),
+                        "不会删除原文件",
+                        MUTED,
+                        DT_LEFT,
+                    );
+                    text(dc, cancel, "取消", BLUE, DT_CENTER);
+                    text(dc, delete, "删除", WHITE, DT_CENTER);
+                    continue;
+                }
+                let kind = match row.kind {
+                    Filter::Images => "图片",
+                    Filter::Files => "文件",
+                    _ if row.html => "HTML",
+                    _ => "文本",
+                };
+                if let Some(icon) = row.icon.as_ref().filter(|image| valid_image(image)) {
+                    image(
+                        dc,
+                        icon,
+                        rect(left, card.top + p(HEADER_TOP + 3), p(20), p(20)),
+                    );
+                } else if row.source.eq_ignore_ascii_case("opaste.exe") {
+                    DrawIconEx(
+                        dc,
+                        left,
+                        card.top + p(HEADER_TOP + 3),
+                        self.source_logo.handle(),
+                        p(20),
+                        p(20),
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+                SelectObject(dc, self.small.0);
+                text(
                     dc,
-                    icon,
-                    rect(left, card.top + p(HEADER_TOP + 3), p(20), p(20)),
+                    rect(left + p(26), top, p(46), p(26)),
+                    kind,
+                    META,
+                    DT_LEFT,
                 );
-            } else if row.source.eq_ignore_ascii_case("opaste.exe") {
-                DrawIconEx(
-                    dc,
-                    left,
-                    card.top + p(HEADER_TOP + 3),
-                    self.source_logo.handle(),
-                    p(20),
-                    p(20),
-                    0,
-                    null_mut(),
-                    DI_NORMAL,
-                );
+                text(dc, self.time_rect(card, view, i), &row.time, META, DT_RIGHT);
+                if !row.source.is_empty() && row.source != "未知来源" {
+                    let marks = self.actions(card, view, i);
+                    let copy = marks
+                        .iter()
+                        .find(|(hit, _)| matches!(hit, Hit::Copy(_)))
+                        .map(|(_, area)| *area)
+                        .unwrap_or(card);
+                    let start = card.left + p(84);
+                    let end = copy.left - p(8);
+                    if end > start {
+                        let source = row.source.strip_suffix(".exe").unwrap_or(&row.source);
+                        text(
+                            dc,
+                            rect(start, top, end - start, p(26)),
+                            source,
+                            MUTED,
+                            DT_LEFT,
+                        );
+                    }
+                }
+                let body_top = card.top + p(BODY_TOP);
+                let body_height = card.bottom - p(BODY_BOTTOM) - body_top;
+                if body_height <= 0 {
+                    continue;
+                }
+                let body = rect(left, body_top, right - left, body_height);
+                if row.kind == Filter::Images {
+                    if let Some(thumbnail) =
+                        row.thumbnail.as_ref().filter(|image| valid_image(image))
+                    {
+                        image(dc, thumbnail, body);
+                    } else {
+                        text(dc, body, "单击查看原图", MUTED, DT_CENTER);
+                    }
+                } else {
+                    let title = if row.note.is_empty() {
+                        &row.label
+                    } else {
+                        &row.note
+                    };
+                    SelectObject(dc, self.body.0);
+                    text_wrap(dc, body, title, INK);
+                }
             }
+        }
+        self.paint_more_text(dc, view);
+    }
+
+    unsafe fn paint_more_text(&self, dc: HDC, view: &View) {
+        let Some(menu) = self.more_menu(view) else {
+            return;
+        };
+        let p = |n| self.px(n);
+        SelectObject(dc, self.edit_font());
+        if view.more_confirm {
+            text(
+                dc,
+                rect(
+                    menu.left + p(14),
+                    menu.top + p(12),
+                    menu.right - menu.left - p(28),
+                    p(24),
+                ),
+                "清空当前所有记录？",
+                INK,
+                DT_LEFT,
+            );
             SelectObject(dc, self.small.0);
             text(
                 dc,
-                rect(left + p(26), top, p(46), p(26)),
-                kind,
-                META,
+                rect(
+                    menu.left + p(14),
+                    menu.top + p(36),
+                    menu.right - menu.left - p(28),
+                    p(22),
+                ),
+                "不会删除原文件",
+                MUTED,
                 DT_LEFT,
             );
-            text(dc, self.time_rect(card, view, i), &row.time, META, DT_RIGHT);
-            if view.hover.row() != Some(i) && !row.source.is_empty() && row.source != "未知来源"
-            {
-                let badges = i32::from(row.favorite) + i32::from(row.pinned);
-                let start = card.left + p(84 + badges * 20);
-                let end = self.time_rect(card, view, i).left - p(8);
-                let source = row.source.strip_suffix(".exe").unwrap_or(&row.source);
-                text(
-                    dc,
-                    rect(start, top, end - start, p(26)),
-                    source,
-                    MUTED,
-                    DT_LEFT,
-                );
-            }
-            let body_top = card.top + p(BODY_TOP);
-            let body_height = card.bottom - p(BODY_BOTTOM) - body_top;
-            if body_height <= 0 {
-                continue;
-            }
-            let body = rect(left, body_top, right - left, body_height);
-            if row.kind == Filter::Images {
-                if let Some(thumbnail) = row.thumbnail.as_ref().filter(|image| valid_image(image)) {
-                    image(dc, thumbnail, body);
-                } else {
-                    text(dc, body, "单击查看原图", MUTED, DT_CENTER);
-                }
-            } else {
-                let title = if row.note.is_empty() {
-                    &row.label
-                } else {
-                    &row.note
-                };
-                SelectObject(dc, self.body.0);
-                text_wrap(dc, body, title, INK);
-            }
+            let [(_, cancel), (_, clear)] = self.more_rows(menu, true);
+            text(dc, cancel, "取消", BLUE, DT_CENTER);
+            text(dc, clear, "清空", WHITE, DT_CENTER);
+        } else {
+            let [(_, clear), (_, settings)] = self.more_rows(menu, false);
+            text(dc, clear, "清空当前所有记录", 0xc53943, DT_LEFT);
+            text(dc, settings, "设置", INK, DT_LEFT);
         }
     }
 
@@ -841,6 +1037,25 @@ impl Paint {
             self.chrome(&mut canvas, view);
             for i in self.rows(view) {
                 self.card_background(&mut canvas, view, i);
+            }
+            if let Some(menu) = self.more_menu(view) {
+                let p = |n| self.px(n);
+                canvas.round(menu, p(12), 0xe1e7f0);
+                canvas.round(inset(menu, p(1)), p(11), WHITE);
+                for (hit, row) in self.more_rows(menu, view.more_confirm) {
+                    let hovered = view.hover == hit;
+                    let color = match (hit, hovered) {
+                        (Hit::ConfirmClear, true) => 0xb42b39,
+                        (Hit::ConfirmClear, false) => 0xcd3946,
+                        (Hit::CancelClear, true) => 0xe1ecff,
+                        (Hit::CancelClear, false) => 0xedf1f7,
+                        (_, true) => 0xeef3fb,
+                        _ => WHITE,
+                    };
+                    if color != WHITE {
+                        canvas.round(row, p(8), color);
+                    }
+                }
             }
         }
         unsafe {
@@ -878,6 +1093,33 @@ impl Paint {
 fn valid_image(image: &Bitmap) -> bool {
     let (w, h) = (image.width, image.height);
     w > 0 && h > 0 && w <= 32767 && h <= 32767 && image.pixels.len() == w as usize * h as usize * 4
+}
+
+pub(super) unsafe fn paint_scaled_image(
+    dc: HDC,
+    bitmap: &Bitmap,
+    origin: (i32, i32),
+    width: i32,
+    height: i32,
+) {
+    if width < 1 || height < 1 {
+        return;
+    }
+    StretchDIBits(
+        dc,
+        origin.0,
+        origin.1,
+        width,
+        height,
+        0,
+        0,
+        bitmap.width as i32,
+        bitmap.height as i32,
+        bitmap.pixels.as_ptr().cast(),
+        &bitmap_info(bitmap.width as i32, bitmap.height as i32),
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
 }
 
 unsafe fn image(dc: HDC, bitmap: &Bitmap, bounds: RECT) -> i32 {
@@ -1197,10 +1439,16 @@ mod tests {
             let x = (16..424)
                 .find(|&x| panel.hit(&view, x, 123) == button)
                 .unwrap();
-            assert!(x < 320, "悬停按钮应位于时间左侧");
+            let time = panel.time_rect(panel.card(0), &view, 3);
+            assert!(x < time.left, "按钮应位于时间左侧");
             view.hover = button;
             assert_eq!(panel.hit(&view, x, 123), button);
             assert_eq!(panel.hit(&view, x, 160), Hit::Row(3));
+            let before = panel.sample(&view);
+            view.hover = Hit::Nothing;
+            panel.restore_hover(&mut view, x, 123);
+            assert_eq!(view.hover, button);
+            assert!(panel.sample(&view).pixels == before.pixels);
         }
         let hover = panel.sample(&view);
         let time_pixels = |image: &Bitmap| {
@@ -1211,6 +1459,165 @@ mod tests {
         };
         assert!(time_pixels(&normal) > 0);
         assert!(time_pixels(&hover) > 0);
+    }
+
+    #[test]
+    fn favorite_and_pin_stay_visible_without_hiding_the_source() {
+        let panel = Paint::new(440, 760, 96).unwrap();
+        let mut view = history();
+        view.rows[3].source = "Notepad.exe".into();
+        view.rows[3].favorite = true;
+        view.rows[3].pinned = false;
+        let idle = panel.sample(&view);
+        let marks = panel.actions(panel.card(0), &view, 3);
+        let favorite = marks
+            .iter()
+            .find(|(hit, _)| matches!(hit, Hit::Favorite(_)))
+            .unwrap()
+            .1;
+        let pin = marks
+            .iter()
+            .find(|(hit, _)| matches!(hit, Hit::Pin(_)))
+            .unwrap()
+            .1;
+        assert_eq!(
+            panel.hit(&view, (favorite.left + favorite.right) / 2, 123),
+            Hit::Favorite(3)
+        );
+        assert_eq!(
+            panel.hit(&view, (pin.left + pin.right) / 2, 123),
+            Hit::Pin(3)
+        );
+        assert!(favorite.left > panel.card(0).left + 120);
+        view.hover = Hit::Row(3);
+        let hovered = panel.sample(&view);
+        let source = |image: &Bitmap| {
+            (111..130)
+                .flat_map(|y| (150..favorite.left).map(move |x| (x, y)))
+                .filter(|&(x, y)| image.pixels[((y * 440 + x) * 4) as usize] < 180)
+                .count()
+        };
+        assert!(source(&idle) > 10);
+        assert!(source(&hovered) > 10);
+    }
+
+    #[test]
+    fn more_menu_lists_clear_and_settings() {
+        let panel = Paint::new(440, 760, 96).unwrap();
+        let mut view = history();
+        assert!(panel.more_menu(&view).is_none());
+        view.more_open = true;
+        let menu = panel.more_menu(&view).unwrap();
+        let rows = panel.more_rows(menu, false);
+        let mid = |area: RECT| ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
+        let (clear_x, clear_y) = mid(rows[0].1);
+        let (settings_x, settings_y) = mid(rows[1].1);
+        assert_eq!(panel.hit(&view, clear_x, clear_y), Hit::ClearRecords);
+        assert_eq!(panel.hit(&view, settings_x, settings_y), Hit::MenuSettings);
+        let image = panel.sample(&view);
+        let red = (rows[0].1.top..rows[0].1.bottom)
+            .flat_map(|y| (rows[0].1.left..rows[0].1.right).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let pixel = &image.pixels[((y * 440 + x) * 4) as usize..][..3];
+                pixel[2] > 160 && pixel[0] < 90
+            })
+            .count();
+        assert!(red > 20, "清空入口应为红色");
+        view.more_confirm = true;
+        let menu = panel.more_menu(&view).unwrap();
+        let rows = panel.more_rows(menu, true);
+        let (cancel_x, cancel_y) = mid(rows[0].1);
+        let (confirm_x, confirm_y) = mid(rows[1].1);
+        assert_eq!(panel.hit(&view, cancel_x, cancel_y), Hit::CancelClear);
+        assert_eq!(panel.hit(&view, confirm_x, confirm_y), Hit::ConfirmClear);
+        assert_eq!(panel.hit(&view, menu.left + 8, menu.top + 8), Hit::Nothing);
+    }
+
+    #[test]
+    fn selected_favorite_and_pin_are_solid() {
+        let panel = Paint::new(440, 760, 96).unwrap();
+        let mut view = history();
+        let plain = panel.sample(&view);
+        view.rows[4].favorite = true;
+        view.rows[4].pinned = true;
+        let marked = panel.sample(&view);
+        assert!(marked.pixels != plain.pixels);
+        let card = panel.card(1);
+        let pin = panel
+            .actions(card, &view, 4)
+            .into_iter()
+            .find(|(hit, _)| matches!(hit, Hit::Pin(_)))
+            .unwrap()
+            .1;
+        let ink = |image: &Bitmap, area: RECT| {
+            (area.top..area.bottom)
+                .flat_map(|y| (area.left..area.right).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let pixel = &image.pixels[((y * 440 + x) * 4) as usize..][..3];
+                    pixel[0] > 160 && pixel[2] < 80
+                })
+                .count()
+        };
+        view.hover = Hit::Pin(4);
+        view.rows[4].pinned = false;
+        let outline = panel.sample(&view);
+        view.rows[4].pinned = true;
+        let solid = panel.sample(&view);
+        let (outline_ink, solid_ink) = (ink(&outline, pin), ink(&solid, pin));
+        assert!(
+            solid_ink > outline_ink + 12,
+            "实心图钉应盖住内部，实心 {solid_ink}，描边 {outline_ink}"
+        );
+        let extent = |image: &Bitmap| {
+            let mut bounds: Option<(i32, i32, i32, i32)> = None;
+            for y in pin.top..pin.bottom {
+                for x in pin.left..pin.right {
+                    let pixel = &image.pixels[((y * 440 + x) * 4) as usize..][..3];
+                    if pixel[0] > 160 && pixel[2] < 80 {
+                        bounds = Some(match bounds {
+                            Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x), b.max(y)),
+                            None => (x, y, x, y),
+                        });
+                    }
+                }
+            }
+            bounds.expect("图钉应有蓝色像素")
+        };
+        let (ol, ot, oright, ob) = extent(&outline);
+        let (sl, st, sright, sb) = extent(&solid);
+        assert!(sl <= ol + 1 && st <= ot + 1, "实心图钉不能比线框更靠内");
+        assert!(
+            sright >= oright - 1 && sb >= ob - 1,
+            "实心图钉不能比线框更瘦"
+        );
+    }
+
+    #[test]
+    fn delete_confirmation_replaces_only_the_target_card() {
+        for (width, height, dpi) in [(440, 760, 96), (380, 674, 120), (880, 1520, 192)] {
+            let panel = Paint::new(width, height, dpi).unwrap();
+            let mut view = history();
+            let before = panel.sample(&view);
+            let card = panel.card(1);
+            view.deleting = Some(view.rows[4].id);
+            let after = panel.sample(&view);
+            assert!(before.pixels != after.pixels);
+            for y in 0..height {
+                if y < card.top || y >= card.bottom {
+                    let start = (y * width * 4) as usize;
+                    let range = start..start + width as usize * 4;
+                    assert!(before.pixels[range.clone()] == after.pixels[range]);
+                }
+            }
+            for (hit, button) in panel.delete_buttons(card) {
+                let x = (button.left + button.right) / 2;
+                let y = (button.top + button.bottom) / 2;
+                assert_eq!(panel.hit(&view, x, y), hit);
+                view.deleting = None;
+                assert_eq!(panel.hit(&view, x, y), Hit::Row(4));
+                view.deleting = Some(view.rows[4].id);
+            }
+        }
     }
 
     #[test]
@@ -1284,7 +1691,13 @@ mod tests {
         for (width, height, name) in [
             (550, 950, "opaste-panel"),
             (380, 674, "opaste-panel-compact"),
+            (440, 760, "opaste-delete"),
         ] {
+            if name == "opaste-delete" {
+                view.hover = Hit::Nothing;
+                view.deleting = Some(view.rows[2].id);
+                view.rows[2].label = "人效/元效指标".into();
+            }
             let panel = Paint::new(width, height, 120).unwrap();
             let mut image = panel.sample(&view);
             for pixel in image.pixels.chunks_exact_mut(4) {

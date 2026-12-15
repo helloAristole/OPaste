@@ -33,6 +33,45 @@ fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+// 旧记录里没有实际格式的 HTML 外壳改回纯文本，避免卡片继续显示 HTML。
+fn drop_plain_html(tx: &Transaction) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT c.id, c.data FROM contents c
+         JOIN entries e ON e.id=c.id
+         WHERE e.kind='text' AND c.data IS NOT NULL",
+    )?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(i64, Vec<u8>)>>>()?;
+    drop(stmt);
+    let mut changed = false;
+    for (id, data) in rows {
+        if opaste::html_has_formatting(&data) {
+            continue;
+        }
+        let body_len: i64 = tx.query_row(
+            "SELECT octet_length(body) FROM contents WHERE id=?",
+            [id],
+            |row| row.get(0),
+        )?;
+        tx.execute("UPDATE contents SET data=NULL WHERE id=?", [id])?;
+        tx.execute(
+            "UPDATE entries SET bytes=? WHERE id=?",
+            params![body_len, id],
+        )?;
+        changed = true;
+    }
+    if changed {
+        tx.execute_batch(
+            "UPDATE byte_usage SET
+                 total=(SELECT coalesce(sum(bytes), 0) FROM entries),
+                 protected=(SELECT coalesce(sum(bytes), 0) FROM entries
+                            WHERE favorite OR pinned)",
+        )?;
+    }
+    Ok(())
+}
+
 impl History {
     pub fn open(dir: &Path, limits: Limits) -> Result<Self, String> {
         let mut db = Connection::open(dir.join("history.sqlite3")).map_err(error)?;
@@ -95,6 +134,7 @@ impl History {
                      + NEW.bytes * ((NEW.favorite OR NEW.pinned) - (OLD.favorite OR OLD.pinned));
              END;",
         ).map_err(error)?;
+        drop_plain_html(&tx).map_err(|e| format!("整理纯文本记录失败：{e}"))?;
         prune(&tx, limits).map_err(error)?;
         tx.commit().map_err(error)?;
         Ok(Self { db, limits })
@@ -306,13 +346,19 @@ impl History {
             return Ok((Vec::new(), Vec::new()));
         };
         let (selection, mut args) = matching_entries(query, filter);
+        // 当前列表的置顶要参与分页，不能先按时间取一页再排序。
+        args.push(Value::Text(pin_scope(filter)));
         args.extend([Value::Integer(PAGE_SIZE), Value::Integer(offset)]);
-        // 先按索引取一页 ID，再查显示内容。旧库只判断富文本是否有 data，不读取原图。
         let sql = format!(
             "WITH page AS (
-                 SELECT id {selection} ORDER BY pinned DESC, seq DESC LIMIT ? OFFSET ?
+                 SELECT id {selection}
+                 ORDER BY EXISTS(
+                     SELECT 1 FROM entry_pins WHERE entry_id=entries.id AND scope=:pin_scope
+                 ) DESC, seq DESC
+                 LIMIT ? OFFSET ?
              )
-             SELECT e.id, e.label, e.kind, e.favorite, e.pinned,
+             SELECT e.id, e.label, e.kind, e.favorite,
+                    EXISTS(SELECT 1 FROM entry_pins WHERE entry_id=e.id AND scope=:pin_scope),
                     CASE WHEN e.kind='text' THEN EXISTS(
                         SELECT 1 FROM contents WHERE id=e.id AND data IS NOT NULL
                     ) ELSE 0 END,
@@ -328,7 +374,9 @@ impl History {
              LEFT JOIN source_icons i ON i.source=e.source
                  AND typeof(i.pixels)='blob' AND length(i.pixels)={ICON_SIZE}*{ICON_SIZE}*4
              LEFT JOIN thumbnails t ON t.id=e.id AND e.kind='image'
-             ORDER BY e.pinned DESC, e.seq DESC"
+             ORDER BY EXISTS(
+                 SELECT 1 FROM entry_pins WHERE entry_id=e.id AND scope=:pin_scope
+             ) DESC, e.seq DESC"
         );
         let mut stmt = self.db.prepare(&sql).map_err(error)?;
         let mut outdated = Vec::new();
@@ -621,16 +669,48 @@ impl History {
     }
 
     pub fn toggle(&mut self, id: i64, pin: bool) -> Result<(), String> {
-        let sql = if pin {
-            "UPDATE entries SET pinned=NOT pinned WHERE id=?"
-        } else {
-            "UPDATE entries SET favorite=NOT favorite WHERE id=?"
-        };
+        self.toggle_scoped(id, pin, Filter::All)
+    }
+
+    /// 收藏在所有列表里相同。置顶按当前列表分开：全部、收藏、每个分组互不影响。
+    pub fn toggle_scoped(&mut self, id: i64, pin: bool, filter: Filter) -> Result<(), String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(error)?;
-        if tx.execute(sql, [id]).map_err(error)? == 0 {
+        if pin {
+            let scope = pin_scope(filter);
+            let removed = tx
+                .execute(
+                    "DELETE FROM entry_pins WHERE entry_id=? AND scope=?",
+                    params![id, scope],
+                )
+                .map_err(error)?;
+            if removed == 0 {
+                let added = tx
+                    .execute(
+                        "INSERT INTO entry_pins(entry_id, scope)
+                         SELECT id, ?2 FROM entries WHERE id=?1",
+                        params![id, scope],
+                    )
+                    .map_err(error)?;
+                if added == 0 {
+                    return Err("记录不存在".into());
+                }
+            }
+            // entries.pinned 只表示“任一列表置顶”，供清理时保护，不决定当前列表的图标。
+            tx.execute(
+                "UPDATE entries SET pinned=EXISTS(
+                     SELECT 1 FROM entry_pins WHERE entry_id=?
+                 ) WHERE id=?",
+                [id, id],
+            )
+            .map_err(error)?;
+        } else if tx
+            .execute("UPDATE entries SET favorite=NOT favorite WHERE id=?", [id])
+            .map_err(error)?
+            == 0
+        {
             return Err("记录不存在".into());
         }
         prune(&tx, self.limits).map_err(error)?;
@@ -644,6 +724,16 @@ impl History {
         Ok(())
     }
 
+    /// 只删除当前列表里的记录。全部、收藏、分组和类型筛选各自独立。
+    pub fn clear_filter(&mut self, filter: Filter) -> Result<(), String> {
+        let (selection, args) = matching_entries("", filter);
+        let sql = format!("DELETE {selection}");
+        self.db
+            .execute(&sql, params_from_iter(args))
+            .map_err(error)?;
+        Ok(())
+    }
+
     pub fn clear(&mut self) -> Result<(), String> {
         self.db
             .execute("DELETE FROM entries WHERE NOT favorite AND NOT pinned", [])
@@ -653,6 +743,15 @@ impl History {
 }
 
 // 统计和分页使用同一套条件。只有搜索且摘要未命中时才匹配正文，跳过图片和 HTML。
+/// 文本、图片、文件都是“全部”的筛选，和全部共用置顶。
+fn pin_scope(filter: Filter) -> String {
+    match filter {
+        Filter::Favorites => "favorites".to_owned(),
+        Filter::Group(id) => format!("group:{id}"),
+        Filter::All | Filter::Text | Filter::Images | Filter::Files => "all".to_owned(),
+    }
+}
+
 fn matching_entries(query: &str, filter: Filter) -> (String, Vec<Value>) {
     let mut conditions = Vec::new();
     let mut args = Vec::new();
@@ -757,6 +856,22 @@ fn migrate_summaries(tx: &Transaction) -> rusqlite::Result<()> {
                 "ALTER TABLE entries ADD COLUMN {name} {definition}"
             ))?;
         }
+    }
+    let pins_exist: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_pins')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !pins_exist {
+        tx.execute_batch(
+            "CREATE TABLE entry_pins (
+                 entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                 scope TEXT NOT NULL,
+                 PRIMARY KEY (entry_id, scope)
+             );
+             INSERT INTO entry_pins(entry_id, scope)
+             SELECT id, 'all' FROM entries WHERE pinned=1;",
+        )?;
     }
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS by_kind_position ON entries(kind, pinned DESC, seq DESC);

@@ -241,11 +241,140 @@ fn wheel_accumulates_partial_steps_and_keeps_layer_size_and_opacity_separate() {
         assert_eq!((editor.size(), editor.opacity), (initial + 2, 95));
         editor.wheel(i16::MAX, false);
         editor.wheel(i16::MIN, true);
-        assert_eq!((editor.size(), editor.opacity), (50, 5));
+        let ceiling = if tool == Tool::Text {
+            let room = editor.selection().unwrap().height() - 16;
+            assert!(room > 50, "文字应能超过 50px");
+            room
+        } else {
+            50
+        };
+        assert_eq!((editor.size(), editor.opacity), (ceiling, 5));
         editor.wheel(i16::MIN, false);
         editor.wheel(i16::MAX, true);
         assert_eq!((editor.size(), editor.opacity), (1, 100));
         editor.apply(Action::Weight(initial));
+    }
+}
+
+#[test]
+fn diagonal_arrow_softens_the_stair_steps() {
+    let frame = capture::Frame::synthetic(80, 80, &[255; 80 * 80 * 4]).unwrap();
+    let mut editor = Editor::new(80, 80);
+    editor.apply(Action::Full);
+    editor.apply(Action::Tool(Tool::Arrow));
+    editor.apply(Action::Color(0x0000ff));
+    editor.apply(Action::Weight(4));
+    editor.begin(Point::new(10, 62));
+    editor.end(Point::new(62, 10));
+    let image = frame.render_sample(&editor, |_| {});
+    let pixel = |x: i32, y: i32| {
+        let index = ((y * 80 + x) * 4) as usize;
+        u32::from(image.pixels[index])
+            | (u32::from(image.pixels[index + 1]) << 8)
+            | (u32::from(image.pixels[index + 2]) << 16)
+    };
+    let mut colors = std::collections::BTreeSet::new();
+    for step in 0..36 {
+        let x = 18 + step;
+        let y = 54 - step;
+        colors.insert(pixel(x, y));
+        colors.insert(pixel(x + 2, y + 2));
+    }
+    assert!(colors.len() > 2, "斜边应有过渡色，实际只有 {colors:?}");
+    assert_eq!(
+        pixel(36, 36),
+        0x00ff_0000,
+        "纯红箭身的 BGRA 字节应为 0,0,255,255"
+    );
+}
+
+#[test]
+fn arrow_palette_colors_match_preview_and_export() {
+    for (color, bgra) in [
+        (0x4643ff, [70, 67, 255, 255]),
+        (0xff801e, [255, 128, 30, 255]),
+    ] {
+        let frame = capture::Frame::synthetic(160, 80, &[255; 160 * 80 * 4]).unwrap();
+        let mut editor = Editor::new(160, 80);
+        editor.apply(Action::Full);
+        editor.apply(Action::Tool(Tool::Arrow));
+        editor.apply(Action::Color(color));
+        editor.apply(Action::Weight(3));
+        editor.begin(Point::new(10, 30));
+        editor.end(Point::new(150, 30));
+        let preview = frame.render_sample(&editor, |dc| unsafe {
+            assert_eq!(
+                windows_sys::Win32::Graphics::Gdi::GetPixel(dc, 50, 30),
+                color
+            );
+        });
+        for y in 28..=32 {
+            let offset = (y * 160 + 50) * 4;
+            let expected = if (29..=31).contains(&y) {
+                bgra
+            } else {
+                [255; 4]
+            };
+            assert_eq!(&preview.pixels[offset..offset + 4], &expected);
+        }
+        editor.apply(Action::Copy);
+        let Some(Output::Copy(export)) = frame.finish(&editor).unwrap() else {
+            panic!("未导出箭头");
+        };
+        assert!(preview == export);
+    }
+}
+
+#[test]
+fn shallow_red_arrow_blends_edges_without_blue_fringe() {
+    for transparent in [false, true] {
+        let frame = capture::Frame::synthetic(640, 100, &vec![255; 640 * 100 * 4]).unwrap();
+        let mut editor = Editor::new(640, 100);
+        editor.apply(Action::Full);
+        editor.apply(Action::Tool(Tool::Arrow));
+        editor.apply(Action::Color(0xff));
+        editor.apply(Action::Weight(3));
+        if transparent {
+            editor.wheel(-1200, true);
+        }
+        editor.begin(Point::new(10, 20));
+        editor.end(Point::new(620, 61));
+        let image = frame.render_sample(&editor, |_| {});
+        let mut shades = std::collections::BTreeSet::new();
+        for row in image.pixels.chunks_exact(640 * 4) {
+            for pixel in row[40 * 4..550 * 4].chunks_exact(4) {
+                assert_eq!(pixel[2], 255);
+                assert_eq!(pixel[0], pixel[1]);
+                shades.insert(pixel[1]);
+            }
+        }
+        assert!(shades.len() > 6, "浅斜线缺少过渡色：{shades:?}");
+    }
+}
+
+#[test]
+fn wheel_resizes_the_shape_just_drawn() {
+    let mut editor = Editor::new(320, 200);
+    editor.apply(Action::Full);
+    let frame = capture::Frame::synthetic(320, 200, &[255; 320 * 200 * 4]).unwrap();
+    for tool in [Tool::Rectangle, Tool::Ellipse, Tool::Pen, Tool::Number] {
+        editor.apply(Action::Tool(tool));
+        let before = editor.marks.len();
+        editor.begin(Point::new(24, 30));
+        editor.end(Point::new(180, 90));
+        assert_eq!(editor.marks.len(), before + 1);
+        let index = editor.marks.len() - 1;
+        let weight = editor.marks[index].weight;
+        let initial = frame.render_sample(&editor, |_| {});
+        editor.wheel(120, false);
+        assert_eq!(editor.marks[index].weight, weight + 1);
+        assert!(editor.styled_outline().is_some());
+        assert!(frame.render_sample(&editor, |_| {}) != initial);
+        editor.begin(Point::new(40, 120));
+        editor.end(Point::new(200, 160));
+        editor.wheel(120, false);
+        assert_eq!(editor.marks[index].weight, weight + 1);
+        assert_eq!(editor.marks[index + 1].weight, weight + 2);
     }
 }
 
@@ -566,6 +695,21 @@ fn toolbar_clicks_never_reset_selection_and_tab_allows_drawing_under_it() {
 }
 
 #[test]
+fn picked_color_matches_the_pixel_channels() {
+    for (pixels, text, color) in [
+        ([0u8, 0, 255, 255], "#FF0000", 0x0000_00ff),
+        ([255, 0, 0, 255], "#0000FF", 0x00ff_0000),
+        ([0x12, 0xab, 0x0f, 255], "#0FAB12", 0x0012_ab0f),
+    ] {
+        let frame = capture::Frame::synthetic(1, 1, &pixels).unwrap();
+        assert_eq!(
+            frame.sample_color(Point::new(0, 0)),
+            Some((text.to_owned(), color))
+        );
+    }
+}
+
+#[test]
 fn output_routes_share_crop_and_picker_uses_original_pixels() {
     let pixels = [0, 0, 0, 0, 0x12, 0xab, 0x0f, 0];
     for action in [Action::Stick, Action::Ocr, Action::Cancel, Action::Pick] {
@@ -611,6 +755,32 @@ fn handles_and_exits_take_priority_over_copying() {
         &toolbar,
         Point::new(450, 180)
     ));
+}
+
+#[test]
+fn picking_keeps_the_screenshot_open_for_another_sample() {
+    let mut editor = Editor::new(80, 40);
+    editor.select_area(Area::new(10, 10, 70, 30));
+    editor.apply(Action::Tool(Tool::Rectangle));
+    editor.begin(Point::new(12, 12));
+    editor.end(Point::new(40, 24));
+    editor.apply(Action::Tool(Tool::Picker));
+    editor.begin(Point::new(20, 16));
+    assert_eq!(editor.result, None);
+    assert_eq!(editor.sample, Some(Point::new(20, 16)));
+    assert_eq!(editor.selection(), Some(Area::new(10, 10, 70, 30)));
+    assert_eq!(editor.marks.len(), 1);
+    assert_eq!(editor.tool, Tool::Picker);
+    editor.sample = None;
+    editor.cursor = Point::new(48, 22);
+    editor.apply(Action::Pick);
+    assert_eq!(editor.result, None);
+    assert_eq!(editor.sample, Some(Point::new(48, 22)));
+    assert_eq!(editor.marks.len(), 1);
+    assert!(editor.leave_picker());
+    assert_eq!(editor.tool, Tool::Select);
+    assert!(editor.pick_notice.is_none());
+    assert!(!editor.leave_picker());
 }
 
 #[test]
