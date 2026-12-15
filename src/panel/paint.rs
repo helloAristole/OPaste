@@ -1105,6 +1105,20 @@ pub(super) unsafe fn paint_scaled_image(
     if width < 1 || height < 1 {
         return;
     }
+    // 先按周围像素平滑放大，再原样贴上，避免最近邻的颗粒和系统放大的发糊。
+    let enlarged;
+    let image = if width > bitmap.width as i32 || height > bitmap.height as i32 {
+        enlarged = bitmap.smooth_enlarge(width as u32, height as u32);
+        &enlarged
+    } else {
+        bitmap
+    };
+    let exact = width == image.width as i32 && height == image.height as i32;
+    let mode = if exact { COLORONCOLOR } else { HALFTONE };
+    let previous = SetStretchBltMode(dc, mode);
+    if mode == HALFTONE {
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+    }
     StretchDIBits(
         dc,
         origin.0,
@@ -1113,13 +1127,16 @@ pub(super) unsafe fn paint_scaled_image(
         height,
         0,
         0,
-        bitmap.width as i32,
-        bitmap.height as i32,
-        bitmap.pixels.as_ptr().cast(),
-        &bitmap_info(bitmap.width as i32, bitmap.height as i32),
+        image.width as i32,
+        image.height as i32,
+        image.pixels.as_ptr().cast(),
+        &bitmap_info(image.width as i32, image.height as i32),
         DIB_RGB_COLORS,
         SRCCOPY,
     );
+    if previous != 0 {
+        SetStretchBltMode(dc, previous);
+    }
 }
 
 unsafe fn image(dc: HDC, bitmap: &Bitmap, bounds: RECT) -> i32 {

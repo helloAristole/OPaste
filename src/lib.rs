@@ -17,6 +17,67 @@ pub struct Bitmap {
     pub pixels: Vec<u8>,
 }
 
+impl Bitmap {
+    /// 用周围像素平滑放大。比直接拉大像素块少颗粒，也比系统缩放少发糊。
+    pub fn smooth_enlarge(&self, width: u32, height: u32) -> Self {
+        if width == 0
+            || height == 0
+            || width < self.width
+            || height < self.height
+            || (width == self.width && height == self.height)
+        {
+            return self.clone();
+        }
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        let x_scale = self.width as f64 / width as f64;
+        let y_scale = self.height as f64 / height as f64;
+        for y in 0..height {
+            let src_y = (y as f64 + 0.5) * y_scale - 0.5;
+            let y1 = src_y.floor();
+            let fy = src_y - y1;
+            for x in 0..width {
+                let src_x = (x as f64 + 0.5) * x_scale - 0.5;
+                let x1 = src_x.floor();
+                let fx = src_x - x1;
+                let offset = (y * width + x) as usize * 4;
+                for channel in 0..3 {
+                    let mut rows = [0.0; 4];
+                    for row in 0..4 {
+                        let sample_y = y1 as i32 + row as i32 - 1;
+                        let mut samples = [0.0; 4];
+                        for column in 0..4 {
+                            let sample_x = x1 as i32 + column as i32 - 1;
+                            samples[column] = self.sample(sample_x, sample_y, channel);
+                        }
+                        rows[row] = cubic(samples[0], samples[1], samples[2], samples[3], fx);
+                    }
+                    let value = cubic(rows[0], rows[1], rows[2], rows[3], fy);
+                    pixels[offset + channel] = value.round().clamp(0.0, 255.0) as u8;
+                }
+                pixels[offset + 3] = 255;
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn sample(&self, x: i32, y: i32, channel: usize) -> f64 {
+        let x = x.clamp(0, self.width as i32 - 1) as u32;
+        let y = y.clamp(0, self.height as i32 - 1) as u32;
+        self.pixels[(y * self.width + x) as usize * 4 + channel] as f64
+    }
+}
+
+fn cubic(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
+    let a = -0.5 * p0 + 1.5 * p1 - 1.5 * p2 + 0.5 * p3;
+    let b = p0 - 2.5 * p1 + 2.0 * p2 - 0.5 * p3;
+    let c = -0.5 * p0 + 0.5 * p2;
+    ((a * t + b) * t + c) * t + p1
+}
+
 /// 坐标相对于送入识别的原图，右、下边界不包含在词框内。
 #[derive(Debug, PartialEq, Eq)]
 pub struct OcrWord {
@@ -221,6 +282,27 @@ fn emphasis(attrs: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Bitmap;
+
+    #[test]
+    fn enlarge_blends_neighbors_instead_of_repeating_pixels() {
+        let source = Bitmap {
+            width: 2,
+            height: 1,
+            pixels: vec![0, 0, 0, 255, 255, 255, 255, 255],
+        };
+        let scaled = source.smooth_enlarge(4, 1);
+        assert_eq!((scaled.width, scaled.height), (4, 1));
+        let second = scaled.pixels[4];
+        let third = scaled.pixels[8];
+        assert!(second > 0 && second < 255);
+        assert!(third > 0 && third < 255);
+        assert!(second < third);
+    }
 }
 
 fn style_value(attrs: &str) -> Option<&str> {

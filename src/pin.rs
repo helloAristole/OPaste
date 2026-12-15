@@ -123,6 +123,7 @@ fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc
             Content::Picture(Picture {
                 original: (image.width as i32, image.height as i32),
                 display: RefCell::new(Arc::new(image)),
+                enlarged: RefCell::new(None),
                 source: RefCell::new(None),
                 task: RefCell::new(None),
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -338,6 +339,7 @@ type PreviewTask = JoinHandle<Option<(Png, Bitmap)>>;
 struct Picture {
     original: Size,
     display: RefCell<Arc<Bitmap>>,
+    enlarged: RefCell<Option<Arc<Bitmap>>>,
     source: RefCell<Option<Png>>,
     task: RefCell<Option<PreviewTask>>,
     cancel: Arc<AtomicBool>,
@@ -365,6 +367,24 @@ impl Picture {
         (image.width as i32, image.height as i32)
     }
 
+    fn for_display(&self, width: i32, height: i32) -> Arc<Bitmap> {
+        let image = self.display.borrow().clone();
+        if width <= image.width as i32 && height <= image.height as i32 {
+            return image;
+        }
+        if self.display_size() != self.original {
+            return image;
+        }
+        if let Some(cached) = self.enlarged.borrow().as_ref() {
+            if cached.width == width as u32 && cached.height == height as u32 {
+                return Arc::clone(cached);
+            }
+        }
+        let scaled = Arc::new(image.smooth_enlarge(width as u32, height as u32));
+        self.enlarged.replace(Some(Arc::clone(&scaled)));
+        scaled
+    }
+
     // 返回是否需要下次定时器继续检查。一次最多运行一个任务，不排队保存旧尺寸。
     fn refresh(&self, target: Size) -> bool {
         if let Some(job) = self.task.take() {
@@ -379,6 +399,7 @@ impl Picture {
             let restored = (bitmap.width as i32, bitmap.height as i32) == self.original;
             self.source.replace((!restored).then_some(source));
             self.display.replace(Arc::new(bitmap));
+            self.enlarged.replace(None);
         }
         if self.display_size() == target {
             return false;
@@ -513,8 +534,12 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
         },
         ..Default::default()
     };
-    SetStretchBltMode(dc, HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, null_mut());
+    let exact = area.right == image.width as i32 && area.bottom == image.height as i32;
+    let mode = if exact { COLORONCOLOR } else { HALFTONE };
+    SetStretchBltMode(dc, mode);
+    if mode == HALFTONE {
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+    }
     StretchDIBits(
         dc,
         0,
@@ -533,7 +558,7 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
 }
 
 unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture) {
-    let image = picture.display.borrow().clone();
+    let image = picture.for_display(area.right, area.bottom);
     let selection = picture.selection.borrow();
     let Some(text) = selection.as_ref().filter(|text| text.has_selection()) else {
         // 无标题栏和留白，整张图片直接覆盖客户区，绝不预先刷白。
