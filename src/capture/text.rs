@@ -572,7 +572,11 @@ unsafe fn pump(
         // 只拦截普通按键。回车交给多行输入框换行，输入法的 VK_PROCESSKEY 也不截走。
         let edit_key = msg.hwnd == edit && msg.message == WM_KEYDOWN;
         let on_parent = msg.hwnd == parent;
-        if msg.message == WM_MOUSEWHEEL && (on_parent || msg.hwnd == edit) {
+        let on_toolbar = matches!(msg.message, WM_LBUTTONDOWN | WM_MOUSEWHEEL)
+            && msg.hwnd != edit
+            && !msg.hwnd.is_null()
+            && GetWindow(msg.hwnd, GW_OWNER) == parent;
+        if msg.message == WM_MOUSEWHEEL && (on_parent || msg.hwnd == edit || on_toolbar) {
             // 统一交给截图窗口累计滚轮；不重建 EDIT，保留输入法和插入点。
             SendMessageW(parent, WM_MOUSEWHEEL, msg.wParam, msg.lParam);
             if editing() && sync_font() {
@@ -583,7 +587,10 @@ unsafe fn pump(
             }
             continue;
         }
-        if on_parent && msg.message == WM_LBUTTONDOWN && keep_style(Point::from_mouse(msg.lParam)) {
+        let changed_style = msg.message == WM_LBUTTONDOWN
+            && ((on_parent && keep_style(Point::from_mouse(msg.lParam)))
+                || (on_toolbar && DispatchMessageW(&msg) == 1));
+        if changed_style {
             // 不把点击交给父窗口，否则会抢走输入焦点。颜色和字号已经写进这段文字。
             let resized = sync_font();
             if editing() {
@@ -598,7 +605,8 @@ unsafe fn pump(
             UpdateWindow(parent);
             continue;
         }
-        if (edit_key && msg.wParam == VK_ESCAPE as usize)
+        // 独立工具栏不抢焦点，按下时先提交文字，抬起时再执行完成或切换工具。
+        if on_toolbar || (edit_key && msg.wParam == VK_ESCAPE as usize)
             || (on_parent && matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN))
         {
             return Ok(Some(current_text(edit)));

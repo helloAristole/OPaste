@@ -549,25 +549,28 @@ impl App {
 
     fn finish_long(&self, image: Bitmap) -> Result<(), String> {
         let copied = clipboard::write_image(self.tray.hwnd, &image);
-        // 只有启用历史时才给异步写入线程一份独立像素。复制或入库失败也保留原图供另存。
-        let recorded = copied.and_then(|()| {
-            if !self.watch.enabled {
-                return Ok(());
-            }
+        // 只有启用历史时才给异步写入线程一份独立像素。复制失败也保留原图供预览和另存。
+        let recorded = if copied.is_ok() && self.watch.enabled {
             let mut pixels = Vec::new();
             pixels
                 .try_reserve_exact(image.pixels.len())
                 .map_err(|_| "内存不足，长截图未写入历史")?;
             pixels.extend_from_slice(&image.pixels);
             self.writer.save_from(
-                Clip::Image(Bitmap { pixels, ..image }),
+                Clip::Image(Bitmap {
+                    width: image.width,
+                    height: image.height,
+                    pixels,
+                }),
                 "opaste.exe".into(),
                 self.history.collection_id()?,
             )
-        });
+        } else {
+            Ok(())
+        };
         // 完成预览不启动整张长图的自动 OCR。
         let preview = pin::show(Clip::Image(image), false);
-        recorded.and(preview)
+        copied.and(recorded).and(preview)
     }
 
     fn panel(&mut self, target: HWND) -> Result<(), String> {
@@ -684,6 +687,39 @@ impl App {
             pin::Request::Save(target) => {
                 let image = target.image()?;
                 capture::save::save_as(&image)
+            }
+            pin::Request::Edit(target) => {
+                let image = target.image()?;
+                let (owner, place, zoom, pan) = target.placement()?;
+                let (arrow, text, line) = (self.arrow_size, self.text_size, self.line_size);
+                let edited = capture::edit_image(
+                    &image,
+                    owner,
+                    place,
+                    zoom,
+                    pan,
+                    &mut self.arrow_size,
+                    &mut self.text_size,
+                    &mut self.line_size,
+                )?;
+                // 新图同步画到原贴图后，再关闭覆盖在上面的编辑窗口。
+                let result = if let Some((image, overlay)) = edited {
+                    let result = target.replace_image(image);
+                    drop(overlay);
+                    result
+                } else {
+                    Ok(())
+                };
+                if self.arrow_size != arrow {
+                    let _ = settings::save_arrow_size(&self.dir, self.arrow_size);
+                }
+                if self.text_size != text {
+                    let _ = settings::save_text_size(&self.dir, self.text_size);
+                }
+                if self.line_size != line {
+                    let _ = settings::save_line_size(&self.dir, self.line_size);
+                }
+                result
             }
             pin::Request::Detect(target) => {
                 if target.closed() {

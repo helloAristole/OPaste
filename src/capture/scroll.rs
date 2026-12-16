@@ -434,10 +434,11 @@ impl Stitch {
     fn new(rect: RECT) -> Result<Self, String> {
         let width = rect.right.saturating_sub(rect.left);
         let height = rect.bottom.saturating_sub(rect.top);
-        if !(32..=16_384).contains(&width) || !(64..=16_384).contains(&height) {
-            return Err("长截图选区至少 32 × 64，单边不能超过 16384 像素".into());
+        if !(32..=65_536).contains(&width) || !(64..=65_536).contains(&height) {
+            return Err("长截图选区至少 32 × 64，单边不能超过 65536 像素".into());
         }
-        let limit = (64 * 1024 * 1024 / (width as usize * 4)).min(16_384);
+        // 按未压缩像素计。窄选区可以拼得更长，宽选区仍受内存上限约束。
+        let limit = (256 * 1024 * 1024 / (width as usize * 4)).min(65_536);
         if height as usize > limit {
             return Err("选区已超过 64 MiB，请缩小选区".into());
         }
@@ -812,15 +813,15 @@ mod tests {
         for (w, h) in [
             (0, 100),
             (128, -2),
-            (16385, 100),
-            (200, 16385),
-            (4096, 4097),
+            (65537, 100),
+            (200, 65537),
+            (16384, 4097),
         ] {
             assert!(Stitch::new(area(w, h)).is_err());
         }
-        assert_eq!(Stitch::new(area(4096, 4096)).unwrap().limit, 4096);
+        assert_eq!(Stitch::new(area(4096, 4096)).unwrap().limit, 16384);
         let mut stitch = Stitch::new(area(WIDTH as i32, HEIGHT as i32)).unwrap();
-        assert_eq!(stitch.limit, 16384);
+        assert_eq!(stitch.limit, 65536);
         stitch.limit = HEIGHT + 5;
         stable(&mut stitch, &page(0, HEIGHT));
         assert_eq!(stable(&mut stitch, &page(40, HEIGHT)), FULL);

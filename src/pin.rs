@@ -47,6 +47,9 @@ struct Pin {
     opacity: Cell<i32>,
     zoom_until: Cell<Option<std::time::Instant>>,
     selecting: Cell<bool>,
+    panning: Cell<bool>,
+    /// 拖动开始时的客户区坐标和当时的平移量。
+    pan_anchor: Cell<(i32, i32, i32, i32)>,
     closed: Cell<bool>,
 }
 
@@ -126,6 +129,7 @@ fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc
                 original: (image.width as i32, image.height as i32),
                 display: RefCell::new(Arc::new(image)),
                 enlarged: RefCell::new(None),
+                pan: Cell::new((0, 0)),
                 source: RefCell::new(None),
                 task: RefCell::new(None),
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -146,6 +150,8 @@ fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc
         opacity: Cell::new(100),
         zoom_until: Cell::new(None),
         selecting: Cell::new(false),
+        panning: Cell::new(false),
+        pan_anchor: Cell::new((0, 0, 0, 0)),
         closed: Cell::new(false),
     });
 
@@ -221,6 +227,18 @@ fn create_hidden(clip: Clip, anchor: Option<POINT>, auto_ocr: bool) -> Result<Rc
     Ok(pin)
 }
 
+pub(super) fn scaled_extent((w, h): Size, zoom: f64) -> Size {
+    let scaled = |n: i32| ((n as f64) * zoom.max(0.0)).round().max(1.0) as i32;
+    (scaled(w), scaled(h))
+}
+
+pub(super) fn clamp_pan(pan: (i32, i32), scaled: Size, window: Size) -> (i32, i32) {
+    (
+        pan.0.clamp(0, (scaled.0 - window.0).max(0)),
+        pan.1.clamp(0, (scaled.1 - window.1).max(0)),
+    )
+}
+
 pub(super) fn zoom_size((w, h): Size, zoom: f64, limit: Size) -> Size {
     let scale = zoom
         .min(limit.0 as f64 / w as f64)
@@ -269,16 +287,21 @@ unsafe fn layout(hwnd: HWND, pin: &Pin, suggested: Option<RECT>, initial: bool) 
     let size = match &pin.content {
         Content::Picture(picture) => {
             let (w, h) = picture.original;
-            let max_zoom = (limit.0 as f64 / w as f64)
+            let fit = (limit.0 as f64 / w as f64)
                 .min(limit.1 as f64 / h as f64)
-                .min(8.0);
+                .min(1.0);
             if initial {
-                pin.zoom.set((max_zoom * 0.65).min(1.0));
+                pin.zoom.set((fit * 0.65).clamp(0.1, 1.0));
+                picture.pan.set((0, 0));
             }
-            let zoom = pin.zoom.get().clamp(max_zoom.min(1.0) * 0.1, max_zoom);
+            // 窗口停在工作区内，放大超过屏幕后在窗口里平移，不再把整张长图压进屏幕。
+            let zoom = pin.zoom.get().clamp(0.1, 8.0);
             pin.zoom.set(zoom);
-            let size = zoom_size(picture.original, zoom, limit);
-            // 连续滚轮事件只缩放现有预览，停下后才按最终尺寸解码。
+            let scaled = scaled_extent(picture.original, zoom);
+            let size = (scaled.0.min(limit.0), scaled.1.min(limit.1));
+            picture
+                .pan
+                .set(clamp_pan(picture.pan.get(), scaled, size));
             let target = zoom_size(picture.original, zoom, picture.original);
             if target != picture.display_size() || picture.task.borrow().is_some() {
                 SetTimer(hwnd, RESAMPLE, 100, None);
@@ -343,6 +366,8 @@ struct Picture {
     original: Size,
     display: RefCell<Arc<Bitmap>>,
     enlarged: RefCell<Option<Arc<Bitmap>>>,
+    /// 放大后超出窗口的部分，从缩放后图像的左上角算起。
+    pan: Cell<(i32, i32)>,
     source: RefCell<Option<Png>>,
     task: RefCell<Option<PreviewTask>>,
     cancel: Arc<AtomicBool>,
@@ -524,6 +549,96 @@ pub(super) fn preview(bytes: &[u8], target: Size, cancel: &AtomicBool) -> Option
     })
 }
 
+unsafe fn draw_visible(dc: HDC, area: RECT, image: &Bitmap, picture: &Picture, zoom: f64) {
+    let scaled = scaled_extent(picture.original, zoom);
+    if scaled.0 <= area.right && scaled.1 <= area.bottom {
+        draw_image(dc, area, image);
+        return;
+    }
+    // 只取窗口里看得到的原图区域，按当前比例绘制，避免把整张长图挤进屏幕。
+    let (ox, oy) = picture.original;
+    let (iw, ih) = (image.width as i32, image.height as i32);
+    let pan = picture.pan.get();
+    let src_x = ((pan.0 as f64 / zoom) * iw as f64 / ox as f64)
+        .floor()
+        .clamp(0.0, (iw - 1) as f64) as i32;
+    let src_y = ((pan.1 as f64 / zoom) * ih as f64 / oy as f64)
+        .floor()
+        .clamp(0.0, (ih - 1) as f64) as i32;
+    let src_w = ((area.right as f64 / zoom) * iw as f64 / ox as f64)
+        .ceil()
+        .clamp(1.0, (iw - src_x) as f64) as i32;
+    let src_h = ((area.bottom as f64 / zoom) * ih as f64 / oy as f64)
+        .ceil()
+        .clamp(1.0, (ih - src_y) as f64) as i32;
+    let crisp = zoom >= 1.0 && image.width as i32 == ox && image.height as i32 == oy;
+    if crisp && src_w < area.right {
+        let crop = crop_bitmap(image, src_x, src_y, src_w, src_h);
+        let shown = crop.smooth_enlarge(area.right as u32, area.bottom as u32);
+        draw_image(dc, area, &shown);
+        return;
+    }
+    draw_source(dc, area, image, src_x, src_y, src_w, src_h, crisp);
+}
+
+fn crop_bitmap(image: &Bitmap, x: i32, y: i32, width: i32, height: i32) -> Bitmap {
+    let stride = image.width as usize * 4;
+    let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in 0..height as usize {
+        let start = (y as usize + row) * stride + x as usize * 4;
+        pixels.extend_from_slice(&image.pixels[start..start + width as usize * 4]);
+    }
+    Bitmap {
+        width: width as u32,
+        height: height as u32,
+        pixels,
+    }
+}
+
+unsafe fn draw_source(
+    dc: HDC,
+    area: RECT,
+    image: &Bitmap,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    crisp: bool,
+) {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: image.width as i32,
+            biHeight: -(image.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mode = if crisp { COLORONCOLOR } else { HALFTONE };
+    SetStretchBltMode(dc, mode);
+    if mode == HALFTONE {
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+    }
+    StretchDIBits(
+        dc,
+        0,
+        0,
+        area.right,
+        area.bottom,
+        src_x,
+        src_y,
+        src_w,
+        src_h,
+        image.pixels.as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+
 unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -560,22 +675,27 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
     );
 }
 
-unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture) {
-    let image = picture.for_display(area.right, area.bottom);
+unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture, zoom: f64) {
+    let scaled = scaled_extent(picture.original, zoom);
+    let image = if scaled.0 <= area.right && scaled.1 <= area.bottom {
+        picture.for_display(area.right, area.bottom)
+    } else {
+        picture.display.borrow().clone()
+    };
     let selection = picture.selection.borrow();
     let Some(text) = selection.as_ref().filter(|text| text.has_selection()) else {
         // 无标题栏和留白，整张图片直接覆盖客户区，绝不预先刷白。
-        draw_image(dc, area, &image);
+        draw_visible(dc, area, &image, picture, zoom);
         return;
     };
     // 只有选词时才需要合成层，提交后立即释放，普通贴图不常驻第二份像素。
     let buffer = CreateCompatibleDC(dc);
     let bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
     if buffer.is_null() || bitmap.is_null() || SelectObject(buffer, bitmap).is_null() {
-        draw_image(dc, area, &image);
+        draw_visible(dc, area, &image, picture, zoom);
         text.paint(dc, area);
     } else {
-        draw_image(buffer, area, &image);
+        draw_visible(buffer, area, &image, picture, zoom);
         text.paint(buffer, area);
         BitBlt(dc, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
     }
@@ -595,7 +715,7 @@ unsafe fn paint(hwnd: HWND, pin: &Pin) {
     if !dc.is_null() && area.right > 0 && area.bottom > 0 {
         match &pin.content {
             Content::Picture(picture) => {
-                paint_picture(dc, area, picture);
+                paint_picture(dc, area, picture, pin.zoom.get());
                 paint_zoom(dc, area, pin);
             }
             Content::Note(_) => {
@@ -727,6 +847,8 @@ unsafe fn menu(hwnd: HWND, pin: &Rc<Pin>) {
     }
     match &pin.content {
         Content::Picture(pic) => {
+            AppendMenuW(menu, MF_STRING, 16, w!("编辑图片"));
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let selected = pic
                 .selection
                 .borrow()
@@ -816,6 +938,7 @@ unsafe fn menu(hwnd: HWND, pin: &Rc<Pin>) {
         13 => pin.select_all(),
         14 => toggle_selection(pin),
         15 => pin.save(),
+        16 => actions::request_edit(pin),
         _ => {}
     }
 }
@@ -827,10 +950,22 @@ fn mouse(lp: LPARAM) -> POINT {
     }
 }
 
+fn picture_overflows(picture: &Picture, zoom: f64, area: RECT) -> bool {
+    let scaled = scaled_extent(picture.original, zoom);
+    scaled.0 > area.right || scaled.1 > area.bottom
+}
+
 unsafe fn begin_drag(hwnd: HWND, pin: &Pin, point: POINT) {
     if let Content::Picture(pic) = &pin.content {
         let mut area = RECT::default();
         GetClientRect(hwnd, &mut area);
+        if picture_overflows(pic, pin.zoom.get(), area) && GetKeyState(VK_MENU as i32) >= 0 {
+            let pan = pic.pan.get();
+            pin.pan_anchor.set((point.x, point.y, pan.0, pan.1));
+            pin.panning.set(true);
+            SetCapture(hwnd);
+            return;
+        }
         if pic.selectable.get() && GetKeyState(VK_MENU as i32) >= 0 {
             let selecting = pic
                 .selection
@@ -912,6 +1047,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONDBLCLK if !text_cursor(hwnd, &pin) => {
             DestroyWindow(hwnd);
         }
+        WM_MOUSEMOVE | WM_LBUTTONUP if pin.panning.get() => {
+            if let Content::Picture(pic) = &pin.content {
+                let (x, y, pan_x, pan_y) = pin.pan_anchor.get();
+                let mut area = RECT::default();
+                GetClientRect(hwnd, &mut area);
+                let scaled = scaled_extent(pic.original, pin.zoom.get());
+                let cursor = mouse(lp);
+                pic.pan.set(clamp_pan(
+                    (pan_x - (cursor.x - x), pan_y - (cursor.y - y)),
+                    scaled,
+                    (area.right, area.bottom),
+                ));
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if msg == WM_LBUTTONUP {
+                pin.panning.set(false);
+                if GetCapture() == hwnd {
+                    ReleaseCapture();
+                }
+            }
+        }
         WM_MOUSEMOVE | WM_LBUTTONUP if pin.selecting.get() => {
             if let Content::Picture(pic) = &pin.content {
                 let mut area = RECT::default();
@@ -928,7 +1084,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 }
             }
         }
-        WM_CAPTURECHANGED => pin.selecting.set(false),
+        WM_CAPTURECHANGED => {
+            pin.selecting.set(false);
+            pin.panning.set(false);
+        }
         WM_COPY => pin.copy(false),
         WM_CONTEXTMENU if GetKeyState(VK_SHIFT as i32) < 0 => pin.copy(true),
         WM_CONTEXTMENU => menu(hwnd, &pin),
@@ -943,7 +1102,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             } else if GetKeyState(VK_SHIFT as i32) < 0 && matches!(pin.content, Content::Note(_)) {
                 scroll(&pin, -(steps * 3.0).round() as i32);
             } else {
-                pin.zoom.set(pin.zoom.get() * 1.2f64.powf(steps));
+                let old = pin.zoom.get();
+                let new = (old * 1.2f64.powf(steps)).clamp(0.1, 8.0);
+                if let Content::Picture(pic) = &pin.content {
+                    let mut cursor = POINT::default();
+                    let mut window = RECT::default();
+                    if GetCursorPos(&mut cursor) != 0
+                        && ScreenToClient(hwnd, &mut cursor) != 0
+                        && GetClientRect(hwnd, &mut window) != 0
+                        && PtInRect(&window, cursor) != 0
+                        && old > 0.0
+                    {
+                        let (px, py) = pic.pan.get();
+                        let image_x = (px + cursor.x) as f64 / old;
+                        let image_y = (py + cursor.y) as f64 / old;
+                        pic.pan.set((
+                            (image_x * new).round() as i32 - cursor.x,
+                            (image_y * new).round() as i32 - cursor.y,
+                        ));
+                    }
+                }
+                pin.zoom.set(new);
                 show_zoom(hwnd, &pin);
                 layout(hwnd, &pin, None, false);
                 UpdateWindow(hwnd);

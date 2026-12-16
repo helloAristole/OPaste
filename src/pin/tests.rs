@@ -64,6 +64,30 @@ fn detection() -> Target {
 }
 
 #[test]
+fn replacing_pixels_preserves_the_pin_and_its_viewport() {
+    let pin = hidden_picture();
+    let hwnd = pin.hwnd.get();
+    unsafe { SendMessageW(hwnd, WM_TIMER, DETECT, 0) };
+    let target = detection();
+    let Content::Picture(picture) = &pin.content else { unreachable!() };
+    pin.zoom.set(2.0);
+    picture.pan.set((30, 16));
+    let (_, before, _, _) = target.placement().unwrap();
+    let mut image = (*target.image().unwrap()).clone();
+    image.pixels[0] = 123;
+    target.replace_image(image).unwrap();
+    let (owner, after, zoom, pan) = target.placement().unwrap();
+    assert_eq!(owner, hwnd);
+    assert_eq!((before.left, before.top), (after.left, after.top));
+    assert_eq!((zoom, pan), (2.0, (30, 16)));
+    assert_eq!(target.image().unwrap().pixels[0], 123);
+    unsafe {
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
 fn first_frame_covers_all_corners_and_highlight_stays_out_of_original() {
     let pin = hidden_picture();
     let Content::Picture(pic) = &pin.content else {
@@ -93,7 +117,7 @@ fn first_frame_covers_all_corners_and_highlight_stays_out_of_original() {
         assert!(!dc.is_null() && !buffer.is_null());
         SelectObject(dc, buffer);
         PatBlt(dc, 0, 0, 128, 64, WHITENESS);
-        paint_picture(dc, area, pic);
+        paint_picture(dc, area, pic, 1.0);
         let color = 0x0f2355;
         for (x, y) in [(0, 0), (127, 0), (0, 63), (127, 63), (18, 16)] {
             assert_eq!(GetPixel(dc, x, y), color);
@@ -101,7 +125,7 @@ fn first_frame_covers_all_corners_and_highlight_stays_out_of_original() {
         let mut text = Selection::new(words(), pic.original);
         text.begin(POINT { x: 18, y: 16 }, area);
         pic.selection.replace(Some(text));
-        paint_picture(dc, area, pic);
+        paint_picture(dc, area, pic, 1.0);
         assert_ne!(GetPixel(dc, 18, 16), color);
         assert_eq!(GetPixel(dc, 90, 16), color);
         assert_eq!(

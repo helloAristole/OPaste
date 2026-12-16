@@ -43,6 +43,11 @@ const BUTTONS: &[(&str, Action)] = &[
     ("复制  Enter", Action::Copy),
 ];
 
+pub(super) const EDIT_TOOLS: &[(&str, Action)] = &[
+    BUTTONS[1], BUTTONS[2], BUTTONS[3], BUTTONS[4], BUTTONS[5], BUTTONS[6], BUTTONS[7],
+    BUTTONS[10], BUTTONS[8], BUTTONS[9], BUTTONS[15], ("完成", Action::Copy),
+];
+
 // Win32 COLORREF 按 0x00BBGGRR 排列。
 const STYLES: &[(&str, Action)] = &[
     ("红色", Action::Color(0x4643ff)),
@@ -128,6 +133,21 @@ struct Panel {
 }
 
 impl Panel {
+    fn hit(self, point: Point, tool: Tool) -> Option<Action> {
+        if !self.area.contains(point) {
+            return None;
+        }
+        for (index, &(_, action)) in self.items.iter().enumerate() {
+            if self.button(index).contains(point) {
+                if let Action::Weight(weight) = action {
+                    return Some(Action::Weight(tool.preset(weight)));
+                }
+                return Some(action);
+            }
+        }
+        None
+    }
+
     fn button(self, index: usize) -> Area {
         let second_row = index >= self.wrap;
         let first = if second_row { self.wrap } else { 0 };
@@ -201,6 +221,10 @@ impl Drop for Toolbar {
 
 impl Toolbar {
     pub fn new(dpi: i32, _width: i32) -> Self {
+        Self::build(dpi, false)
+    }
+
+    pub(super) fn build(dpi: i32, editing: bool) -> Self {
         let dpi = dpi.clamp(96, 384);
         let font = unsafe {
             CreateFontW(
@@ -223,7 +247,7 @@ impl Toolbar {
         Self {
             font,
             dpi,
-            icons: icons::Icons::new((20 * dpi + 48) / 96),
+            icons: icons::Icons::new((20 * dpi + 48) / 96, editing),
         }
     }
 
@@ -231,7 +255,92 @@ impl Toolbar {
         (size * self.dpi + 48) / 96
     }
 
+    fn edit_panel(&self, available: i32) -> Panel {
+        let pad = self.px(4);
+        let count = EDIT_TOOLS.len() as i32;
+        let cell = self.px(32).min((available - 6 * pad) / count).max(1);
+        Panel {
+            area: Area::new(0, 0, count * cell + 6 * pad, cell + 2 * pad),
+            items: EDIT_TOOLS,
+            dividers: &[8, 10],
+            wrap: EDIT_TOOLS.len(),
+            cell,
+            pad,
+        }
+    }
+
+    fn edit_palette(&self, main: Panel, tool: Tool) -> Panel {
+        let (items, divider) = if tool == Tool::Mosaic {
+            (MOSAIC, &[3][..])
+        } else {
+            (STYLES, &[8][..])
+        };
+        let pad = main.pad;
+        let width = main.area.width();
+        let cell = self.px(26).min((width - 4 * pad - self.px(60)) / STYLES.len() as i32).max(1);
+        let top = main.area.bottom;
+        Panel {
+            area: Area::new(0, top, width, top + cell + 2 * pad),
+            items,
+            dividers: divider,
+            wrap: items.len(),
+            cell,
+            pad,
+        }
+    }
+
+    pub(super) fn edit_bounds(&self, image: RECT, work: RECT) -> Area {
+        let main = self.edit_panel(work.right - work.left);
+        let size = main.area;
+        let height = self.edit_palette(main, Tool::Arrow).area.bottom;
+        let gap = self.px(6);
+        let x = image.left + (image.right - image.left - size.width()) / 2;
+        let x = x.clamp(work.left, (work.right - size.width()).max(work.left));
+        let mut y = image.bottom + gap;
+        if y + height > work.bottom {
+            y = image.top - gap - height;
+        }
+        let y = y.clamp(work.top, (work.bottom - height).max(work.top));
+        Area::new(x, y, x + size.width(), y + height)
+    }
+
+    pub(super) fn edit_hit(&self, width: i32, point: Point, tool: Tool) -> Option<Action> {
+        let main = self.edit_panel(width);
+        let palette = self.edit_palette(main, tool);
+        for panel in [main, palette] {
+            if let Some(action) = panel.hit(point, tool) {
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    pub(super) unsafe fn paint_edit(&self, dc: HDC, editor: &Editor, width: i32) {
+        let panel = self.edit_panel(width);
+        let palette = self.edit_palette(panel, editor.tool);
+        let saved = SaveDC(dc);
+        if saved == 0 {
+            return;
+        }
+        SelectObject(dc, GetStockObject(NULL_PEN));
+        SelectObject(dc, GetStockObject(DC_BRUSH));
+        if !self.font.is_null() {
+            SelectObject(dc, self.font);
+        }
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetDCBrushColor(dc, WHITE);
+        let bounds = Area::new(0, 0, width, palette.area.bottom);
+        FillRect(dc, &rect(bounds), GetStockObject(DC_BRUSH));
+        self.paint_panel(dc, editor, panel);
+        self.paint_panel(dc, editor, palette);
+        paint_palette_value(dc, palette, editor);
+        RestoreDC(dc, saved);
+    }
+
     fn layout(&self, editor: &Editor) -> Option<Layout> {
+        if editor.editing {
+            return None;
+        }
         // 只有重新框选时才随拖动隐藏工具栏，绘制和移动标注时保持原位。
         let selecting = editor.tool == Tool::Select && editor.dragging();
         if editor.hidden || selecting {
@@ -360,16 +469,8 @@ impl Toolbar {
 
     pub fn hit_test(&self, editor: &Editor, point: Point) -> Option<Action> {
         for panel in self.layout(editor)?.panels() {
-            if !panel.area.contains(point) {
-                continue;
-            }
-            for (index, &(_, action)) in panel.items.iter().enumerate() {
-                if panel.button(index).contains(point) {
-                    if let Action::Weight(weight) = action {
-                        return Some(Action::Weight(editor.tool.preset(weight)));
-                    }
-                    return Some(action);
-                }
+            if let Some(action) = panel.hit(point, editor.tool) {
+                return Some(action);
             }
         }
         None
@@ -391,6 +492,9 @@ impl Toolbar {
     }
 
     pub unsafe fn paint(&self, dc: HDC, editor: &Editor, _frame: &Frame) {
+        if editor.editing {
+            return;
+        }
         let Some(area) = editor.visible_area() else {
             return;
         };
@@ -411,12 +515,7 @@ impl Toolbar {
                 self.paint_panel(dc, editor, panel);
             }
             if let Some(panel) = layout.palette {
-                let last = panel.button(panel.items.len() - 1);
-                let right = panel.area.right - panel.pad;
-                if right > last.right {
-                    let readout = Area::new(last.right + panel.pad, last.top, right, last.bottom);
-                    paint_readout(dc, readout, &palette_value(editor));
-                }
+                paint_palette_value(dc, panel, editor);
             }
             for panel in layout.panels() {
                 for (index, &(hint, action)) in panel.items.iter().enumerate() {
@@ -554,7 +653,7 @@ impl Toolbar {
                 || action == Action::Color(editor.color)
                 || matches!(action, Action::MosaicBlock(size) if size == editor.mosaic_block)
                 || matches!(action, Action::MosaicBrush(brush) if brush == editor.mosaic_brush);
-            let highlight = active || (!editor.dragging() && button.contains(editor.cursor));
+            let highlight = active || (!editor.editing && !editor.dragging() && button.contains(editor.cursor));
             if highlight {
                 rounded(dc, inset(button, 1), pad * 3, tint());
             }
@@ -706,6 +805,15 @@ unsafe fn rounded(dc: HDC, area: Area, diameter: i32, color: u32) {
     );
 }
 
+unsafe fn paint_palette_value(dc: HDC, panel: Panel, editor: &Editor) {
+    let last = panel.button(panel.items.len() - 1);
+    let right = panel.area.right - panel.pad;
+    if right > last.right {
+        let readout = Area::new(last.right + panel.pad, last.top, right, last.bottom);
+        paint_readout(dc, readout, &palette_value(editor));
+    }
+}
+
 fn style_value(size: i32) -> String {
     format!("{size}px")
 }
@@ -773,6 +881,52 @@ unsafe fn badge(dc: HDC, area: Area, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_style_buttons_match_capture_presets() {
+        let bar = Toolbar::build(144, true);
+        let main = bar.edit_panel(1280);
+        let width = main.area.width();
+        for tool in [Tool::Arrow, Tool::Rectangle, Tool::Ellipse, Tool::Pen, Tool::Text, Tool::Number, Tool::Mosaic] {
+            let palette = bar.edit_palette(main, tool);
+            let expected = if tool == Tool::Mosaic { MOSAIC } else { STYLES };
+            for (index, &(_, action)) in expected.iter().enumerate() {
+                let point = center(palette.button(index));
+                let expected = match action {
+                    Action::Weight(w) => Action::Weight(tool.preset(w)),
+                    other => other,
+                };
+                assert_eq!(bar.edit_hit(width, point, tool), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn pin_edit_buttons_stay_on_screen_and_do_not_intercept_the_image() {
+        let work = RECT { left: -1280, top: 0, right: 0, bottom: 960 };
+        let mut image = RECT { left: -100, top: 120, right: 0, bottom: 260 };
+        let bar = Toolbar::build(144, true);
+        let bounds = bar.edit_bounds(image, work);
+        assert_eq!(bounds.right, work.right);
+        assert!(bounds.top > image.bottom);
+        let panel = bar.edit_panel(bounds.width());
+        for i in 0..EDIT_TOOLS.len() {
+            assert_eq!(bar.edit_hit(bounds.width(), center(panel.button(i)), Tool::Arrow), Some(EDIT_TOOLS[i].1));
+        }
+        assert_eq!(bar.edit_hit(bounds.width(), Point::new(0, 0), Tool::Arrow), None);
+        image.bottom = work.bottom;
+        assert!(bar.edit_bounds(image, work).bottom < image.top);
+
+        let mut editor = Editor::new(800, 400);
+        editor.select_area(editor.screen);
+        editor.editing = true;
+        editor.tool = Tool::Arrow;
+        assert!(bar.layout(&editor).is_none());
+        bar.mouse_down(&mut editor, Point::new(400, 375));
+        editor.end(Point::new(490, 340));
+        assert_eq!(editor.marks.len(), 1);
+        assert_eq!(editor.result, None);
+    }
 
     #[test]
     fn arrow_gestures_keep_toolbar_and_palette_in_place() {

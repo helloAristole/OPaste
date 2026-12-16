@@ -2,7 +2,7 @@
 use super::*;
 use opaste::OcrWord;
 use std::collections::VecDeque;
-use std::rc::Weak;
+use std::rc::{Rc, Weak};
 use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
 
 pub enum Request {
@@ -10,6 +10,7 @@ pub enum Request {
     Image(Target),
     Save(Target),
     Detect(Target),
+    Edit(Target),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +29,10 @@ fn enqueue(request: Request) {
     unsafe { PostMessageW(null_mut(), WM_NULL, 0, 0) };
 }
 
+pub(super) fn request_edit(pin: &Rc<Pin>) {
+    enqueue(Request::Edit(Target(Rc::downgrade(pin))));
+}
+
 pub fn next_request() -> Option<Request> {
     REQUESTS.with_borrow_mut(VecDeque::pop_front)
 }
@@ -41,6 +46,42 @@ impl Target {
 
     pub fn closed(&self) -> bool {
         self.live().is_none()
+    }
+
+    pub fn replace_image(&self, image: Bitmap) -> Result<(), String> {
+        let pin = self.live().ok_or("贴图已关闭")?;
+        let Content::Picture(picture) = &pin.content else {
+            return Err("不是图片贴图".into());
+        };
+        if image.width as i32 != picture.original.0 || image.height as i32 != picture.original.1 {
+            return Err("编辑结果尺寸不一致".into());
+        }
+        // 旧缩略图任务即使稍后完成，也不能覆盖编辑结果。
+        unsafe { KillTimer(pin.hwnd.get(), RESAMPLE) };
+        drop(picture.task.take());
+        picture.display.replace(Arc::new(image));
+        picture.enlarged.replace(None);
+        picture.source.replace(None);
+        picture.selection.replace(None);
+        unsafe {
+            InvalidateRect(pin.hwnd.get(), null(), 0);
+            UpdateWindow(pin.hwnd.get());
+        }
+        Ok(())
+    }
+
+    pub fn placement(&self) -> Result<(HWND, RECT, f64, (i32, i32)), String> {
+        let pin = self.live().ok_or("贴图已关闭")?;
+        let Content::Picture(picture) = &pin.content else {
+            return Err("不是图片贴图".into());
+        };
+        let mut rect = RECT::default();
+        unsafe {
+            if GetWindowRect(pin.hwnd.get(), &mut rect) == 0 {
+                return Err("无法读取贴图位置".into());
+            }
+        }
+        Ok((pin.hwnd.get(), rect, pin.zoom.get(), picture.pan.get()))
     }
 
     pub fn image(&self) -> Result<Arc<Bitmap>, String> {

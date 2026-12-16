@@ -23,6 +23,10 @@ struct Window {
 
 impl Snap {
     /// 冻屏显示前采集一次，只保留按前后顺序排列的矩形。
+    pub(super) fn empty() -> Self {
+        Self { windows: Vec::new() }
+    }
+
     pub fn collect(origin: Point, screen: Area) -> Self {
         let mut controls_left = MAX_CONTROLS;
         let windows = collect_windows(null_mut(), origin, screen, 0, &mut controls_left);

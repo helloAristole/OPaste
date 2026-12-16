@@ -6,6 +6,13 @@ use std::sync::atomic::AtomicBool;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 
 #[test]
+fn long_image_can_zoom_past_the_screen_and_stay_in_range() {
+    let scaled = pin::scaled_extent((400, 4000), 2.0);
+    assert_eq!(scaled, (800, 8000));
+    assert_eq!(pin::clamp_pan((-20, 9000), scaled, (800, 600)), (0, 7400));
+}
+
+#[test]
 fn fit_preserves_aspect_ratio_and_never_rounds_to_zero() {
     let fit = |size| pin::zoom_size(size, 1.0, (800, 600));
     assert_eq!(fit((4000, 2000)), (800, 400));

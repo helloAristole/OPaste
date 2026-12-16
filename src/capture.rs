@@ -54,6 +54,286 @@ impl Drop for Overlay {
     }
 }
 
+pub fn edit_image(
+    source: &Bitmap,
+    owner: HWND,
+    place: RECT,
+    zoom: f64,
+    pan: (i32, i32),
+    arrow_size: &mut i32,
+    text_size: &mut i32,
+    line_size: &mut i32,
+) -> Result<Option<(Bitmap, Overlay)>, String> {
+    if ACTIVE.replace(true) {
+        return Ok(None);
+    }
+    let result = unsafe { edit(source, owner, place, zoom, pan, arrow_size, text_size, line_size) };
+    ACTIVE.set(false);
+    result
+}
+
+unsafe fn edit(
+    source: &Bitmap,
+    owner: HWND,
+    place: RECT,
+    zoom: f64,
+    pan: (i32, i32),
+    arrow_size: &mut i32,
+    text_size: &mut i32,
+    line_size: &mut i32,
+) -> Result<Option<(Bitmap, Overlay)>, String> {
+    if source.width == 0
+        || source.height == 0
+        || source.width > 32767
+        || source.height > 32767
+        || source.pixels.len() != source.width as usize * source.height as usize * 4
+    {
+        return Err("这张图片无法编辑".into());
+    }
+    let width = (place.right - place.left).max(1);
+    let height = (place.bottom - place.top).max(1);
+    let zoom = zoom.max(0.05);
+    let left = (pan.0 as f64 / zoom)
+        .round()
+        .clamp(0.0, (source.width as i32 - 1).max(0) as f64) as i32;
+    let top = (pan.1 as f64 / zoom)
+        .round()
+        .clamp(0.0, (source.height as i32 - 1).max(0) as f64) as i32;
+    let src = RECT {
+        left,
+        top,
+        right: (left + (width as f64 / zoom).round() as i32).clamp(left + 1, source.width as i32),
+        bottom: (top + (height as f64 / zoom).round() as i32).clamp(top + 1, source.height as i32),
+    };
+    let display = Frame::from_bitmap(source)?.view_bitmap(src, width, height)?;
+    let frame = Frame::from_bitmap(&display)?;
+    drop(display);
+    let mut editor = Editor::new(width, height);
+    editor.arrow_size = *arrow_size;
+    editor.text_size = *text_size;
+    editor.weight = *line_size;
+    editor.editing = true;
+    editor.monitors.push(editor.screen);
+    editor.select_area(editor.screen);
+    editor.tool = Tool::Arrow;
+    let origin = Point::new(place.left, place.top);
+    let class = wide("OPaste.Capture.Overlay");
+    let instance = GetModuleHandleW(null());
+    let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance,
+        hCursor: LoadCursorW(null_mut(), IDC_CROSS),
+        lpszClassName: class.as_ptr(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return Err("无法注册编辑窗口".into());
+    }
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        class.as_ptr(),
+        wide("编辑图片").as_ptr(),
+        WS_POPUP | WS_CLIPCHILDREN,
+        origin.x,
+        origin.y,
+        width,
+        height,
+        owner,
+        null_mut(),
+        instance,
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err("无法打开图片编辑".into());
+    }
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let session = Session {
+        editor: RefCell::new(editor),
+        frame,
+        toolbar: Toolbar::build(dpi, true),
+        edit_bar: Cell::new(null_mut()),
+        snap: snap::Snap::empty(),
+        level: Cell::new(0),
+        windows_only: Cell::new(true),
+        show_lens: false,
+        text_at: Cell::new(None),
+        transcript: RefCell::new(transcript::Transcript::new(dpi)),
+        dpi,
+        destroyed: Cell::new(false),
+        paint_failed: Cell::new(false),
+    };
+    let pointer = &session as *const Session as isize;
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, pointer);
+    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != pointer {
+        DestroyWindow(hwnd);
+        return Err("无法初始化图片编辑".into());
+    }
+    // 原贴图始终可见。两扇窗口都准备好再显示，初始化失败也要解除 Session 指针。
+    let result = edit_bar(hwnd, place, &session.toolbar).and_then(|bar| {
+        session.edit_bar.set(bar);
+        InvalidateRect(hwnd, null(), 0);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        UpdateWindow(hwnd);
+        ShowWindow(bar, SW_SHOWNOACTIVATE);
+        UpdateWindow(bar);
+        pump(hwnd, &session)
+    });
+    *arrow_size = session.editor.borrow().arrow_size;
+    *text_size = session.editor.borrow().text_size;
+    *line_size = session.editor.borrow().weight;
+    if session.destroyed.get() {
+        return result.map(|_| None);
+    }
+    // 先解除栈引用，保留最后一帧，等底下的贴图完成重绘后再释放窗口。
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    let overlay = Overlay { hwnd, anchor: POINT { x: place.left, y: place.top } };
+    result?;
+    let mut editor = session.editor.into_inner();
+    if editor.result != Some(Action::Copy) || editor.marks.is_empty() {
+        return Ok(None);
+    }
+    Ok(bake_edits(source, &mut editor, zoom, pan)?.map(|bitmap| (bitmap, overlay)))
+}
+
+fn bake_edits(
+    source: &Bitmap,
+    editor: &mut Editor,
+    zoom: f64,
+    pan: (i32, i32),
+) -> Result<Option<opaste::Bitmap>, String> {
+    let zoom = zoom.max(0.05);
+    for mark in &mut editor.marks {
+        place_mark(mark, zoom, pan);
+    }
+    editor.retarget(source.width as i32, source.height as i32);
+    let Some(Output::Copy(bitmap)) = Frame::from_bitmap(source)?.finish(editor)? else {
+        return Ok(None);
+    };
+    Ok(Some(bitmap))
+}
+
+/// 编辑时的坐标是贴图窗口里的像素。画回原图时还原到当时的缩放和平移。
+fn place_mark(mark: &mut Mark, zoom: f64, pan: (i32, i32)) {
+    let point = |point: Point| {
+        Point::new(
+            ((pan.0 as f64 + point.x as f64) / zoom).round() as i32,
+            ((pan.1 as f64 + point.y as f64) / zoom).round() as i32,
+        )
+    };
+    mark.start = point(mark.start);
+    mark.end = point(mark.end);
+    for corner in &mut mark.path {
+        let mapped = point(Point::new(corner.x, corner.y));
+        corner.x = mapped.x;
+        corner.y = mapped.y;
+    }
+    mark.weight = (mark.weight as f64 / zoom).round().max(1.0) as i32;
+}
+
+unsafe fn edit_bar(owner: HWND, anchor: RECT, toolbar: &Toolbar) -> Result<HWND, String> {
+    let class = wide("OPaste.Pin.EditBar");
+    let instance = GetModuleHandleW(null());
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(edit_bar_proc),
+        hInstance: instance,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: class.as_ptr(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return Err("无法注册编辑工具栏".into());
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+        return Err("无法读取贴图所在屏幕".into());
+    }
+    let bounds = toolbar.edit_bounds(anchor, info.rcWork);
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        class.as_ptr(),
+        wide("编辑").as_ptr(),
+        WS_POPUP,
+        bounds.left,
+        bounds.top,
+        bounds.width(),
+        bounds.height(),
+        owner,
+        null_mut(),
+        instance,
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err("无法打开编辑工具栏".into());
+    }
+    Ok(hwnd)
+}
+
+unsafe extern "system" fn edit_bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if !matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_PAINT | WM_MOUSEACTIVATE | WM_MOUSEWHEEL) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let owner = GetWindow(hwnd, GW_OWNER);
+    let pointer = GetWindowLongPtrW(owner, GWLP_USERDATA) as *const Session;
+    let Some(session) = pointer.as_ref() else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    let mut rect = RECT::default();
+    GetClientRect(hwnd, &mut rect);
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEWHEEL => SendMessageW(owner, msg, wp, lp),
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            let tool = session.editor.borrow().tool;
+            let Some(action) = session.toolbar.edit_hit(rect.right, Point::from_mouse(lp), tool) else {
+                return 1;
+            };
+            // 样式在按下时应用，文字输入框可以同步更新字体并保留插入点。
+            let style = matches!(
+                action,
+                Action::Color(_) | Action::Weight(_) | Action::MosaicBrush(_) | Action::MosaicBlock(_)
+            );
+            if style != (msg == WM_LBUTTONDOWN) {
+                return 0;
+            }
+            session.editor.borrow_mut().apply(action);
+            if session.editor.borrow().result.is_none() {
+                InvalidateRect(hwnd, null(), 0);
+                InvalidateRect(owner, null(), 0);
+            }
+            1
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            if let Ok(editor) = session.editor.try_borrow() {
+                // 一次提交两行按钮，避免切换样式时先露出白底。
+                let buffer = CreateCompatibleDC(dc);
+                let bitmap = CreateCompatibleBitmap(dc, rect.right, rect.bottom);
+                if !buffer.is_null() && !bitmap.is_null() && !SelectObject(buffer, bitmap).is_null() {
+                    session.toolbar.paint_edit(buffer, &editor, rect.right);
+                    BitBlt(dc, 0, 0, rect.right, rect.bottom, buffer, 0, 0, SRCCOPY);
+                } else {
+                    session.toolbar.paint_edit(dc, &editor, rect.right);
+                }
+                if !buffer.is_null() {
+                    DeleteDC(buffer);
+                }
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
 pub struct Options<'a> {
     pub windows_only: bool,
     pub show_lens: bool,
@@ -68,6 +348,7 @@ struct TextRequest {
 }
 
 struct Session {
+    edit_bar: Cell<HWND>,
     editor: RefCell<Editor>,
     frame: Frame,
     toolbar: Toolbar,
@@ -104,9 +385,10 @@ unsafe extern "system" fn collect_monitor(
     1
 }
 
+// 派发其他窗口消息时可能再次收到截图热键。编辑贴图也占用这一次。
+thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
+
 pub fn run(options: Options<'_>) -> Result<Option<Output>, String> {
-    // 派发其他窗口消息时可能再次收到截图热键。
-    thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
     if ACTIVE.replace(true) {
         return Ok(None);
     }
@@ -241,6 +523,7 @@ unsafe fn open(options: Options<'_>) -> Result<Option<Output>, String> {
         dpi,
         destroyed: Cell::new(false),
         paint_failed: Cell::new(false),
+        edit_bar: Cell::new(null_mut()),
     };
     // 仅在当前线程的模态循环中借出地址；移动或释放 session 前解除关联。
     let pointer = &session as *const Session as isize;
@@ -360,6 +643,10 @@ unsafe fn pump(hwnd: HWND, session: &Session) -> Result<(), String> {
                 if let Some(index) = request.existing {
                     session.editor.borrow_mut().use_text_style(index);
                     session.editor.borrow_mut().editing_text = Some(index);
+                    let bar = session.edit_bar.get();
+                    if !bar.is_null() {
+                        InvalidateRect(bar, null(), 0);
+                    }
                 }
                 if let Some((anchor, value)) = text::input(
                     hwnd,
@@ -378,6 +665,10 @@ unsafe fn pump(hwnd: HWND, session: &Session) -> Result<(), String> {
             }
             if !session.destroyed.get() {
                 InvalidateRect(hwnd, null(), 0);
+                if !session.edit_bar.get().is_null() {
+                    // 直接点完成时，抬起鼠标前先把刚提交的文字画到预览上。
+                    UpdateWindow(hwnd);
+                }
             }
             continue;
         }
@@ -405,8 +696,17 @@ unsafe fn pump(hwnd: HWND, session: &Session) -> Result<(), String> {
                     continue;
                 }
                 TranslateMessage(&msg);
+                let bar = session.edit_bar.get();
+                let style = || {
+                    let editor = session.editor.borrow();
+                    (editor.tool, editor.color, editor.size(), editor.mosaic_brush)
+                };
+                let previous = (!bar.is_null()).then(style);
                 DispatchMessageW(&msg);
                 keep_sample(hwnd, session);
+                if !session.destroyed.get() && previous.is_some_and(|before| before != style()) {
+                    InvalidateRect(bar, null(), 0);
+                }
             }
         }
     }
@@ -535,6 +835,11 @@ unsafe fn key_press(session: &Session, key: u16) {
     let shift = GetKeyState(VK_SHIFT as i32) < 0;
     let mut editor = session.editor.borrow_mut();
     editor.set_shift(shift);
+    if editor.editing
+        && (matches!(key, VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN) || (ctrl && key == VK_A))
+    {
+        return;
+    }
     if shift && !ctrl {
         if let Some(action) = shift_shortcut(key) {
             editor.apply(action);
@@ -644,7 +949,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             EndPaint(hwnd, &ps);
             return 0;
         }
-        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE => editor.borrow_mut().apply(Action::Cancel),
+        WM_ACTIVATE if wp as u16 as u32 == WA_INACTIVE && !editor.borrow().editing => {
+            editor.borrow_mut().apply(Action::Cancel);
+        }
         WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => {
             editor.borrow_mut().apply(Action::Cancel);
         }
@@ -747,6 +1054,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         .then_some((before, after, toolbar))
                 }
             };
+            let bar = session.edit_bar.get();
+            if !bar.is_null() {
+                InvalidateRect(bar, null(), 0);
+            }
             // 输入中只改字号，画面等输入框按新尺寸一次画完。整窗重画会把字闪掉。
             if !editing {
                 if let Some((before, after, toolbar)) = refresh {

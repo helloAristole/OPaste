@@ -4,12 +4,14 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Graphics::Gdi::*;
 
-use super::{accent, center, ink, tint, Action, Area, Tool, BUTTONS, WHITE};
+use super::{accent, center, ink, tint, Action, Area, Tool, BUTTONS, EDIT_TOOLS, WHITE};
 
 const SCALE: i32 = 4;
 
 pub(super) struct Icons {
     size: i32,
+    editing: bool,
+    buttons: &'static [(&'static str, Action)],
     pixels: Vec<u32>,
 }
 
@@ -29,12 +31,15 @@ fn bitmap_info(size: i32) -> BITMAPINFO {
 }
 
 impl Icons {
-    pub(super) fn new(size: i32) -> Self {
+    pub(super) fn new(size: i32, editing: bool) -> Self {
+        let buttons = if editing { EDIT_TOOLS } else { BUTTONS };
         let mut icons = Self {
             size,
+            editing,
+            buttons,
             pixels: Vec::new(),
         };
-        let len = size as usize * size as usize * 2 * BUTTONS.len();
+        let len = size as usize * size as usize * 2 * buttons.len();
         if icons.pixels.try_reserve_exact(len).is_err() {
             return icons;
         }
@@ -61,11 +66,11 @@ impl Icons {
                 && !SelectObject(dc, pen).is_null()
             {
                 SelectObject(dc, GetStockObject(NULL_BRUSH));
-                for &(_, action) in BUTTONS {
+                for &(_, action) in buttons {
                     if PatBlt(dc, 0, 0, side, side, BLACKNESS) == 0 {
                         break;
                     }
-                    draw(dc, action, 0, 0, side, WHITE);
+                    draw(dc, action, 0, 0, side, WHITE, editing);
                     if GdiFlush() == 0 {
                         break;
                     }
@@ -155,14 +160,14 @@ impl Icons {
             SelectObject(dc, GetStockObject(NULL_BRUSH));
             let color = if highlight { accent() } else { ink() };
             SetDCPenColor(dc, color);
-            draw(dc, BUTTONS[index].1, x, y, size, color);
+            draw(dc, self.buttons[index].1, x, y, size, color, self.editing);
             RestoreDC(dc, saved);
         }
     }
 }
 
 // 所有路径共用 24 × 24 网格，保留两侧留白，让相邻图标的笔画和视觉重心一致。
-unsafe fn draw(dc: HDC, action: Action, left: i32, top: i32, size: i32, color: u32) {
+unsafe fn draw(dc: HDC, action: Action, left: i32, top: i32, size: i32, color: u32, editing: bool) {
     let x = |v: i32| left + (v * size + 12) / 24;
     let y = |v: i32| top + (v * size + 12) / 24;
     let point = |(u, v)| POINT { x: x(u), y: y(v) };
@@ -264,7 +269,7 @@ unsafe fn draw(dc: HDC, action: Action, left: i32, top: i32, size: i32, color: u
             line(&[(5, 5), (19, 19)]);
             line(&[(19, 5), (5, 19)]);
         }
-        // 这个按钮执行复制，不用勾号表示确认。
+        Action::Copy if editing => line(&[(3, 12), (9, 18), (21, 5)]),
         Action::Copy => {
             line(&[(9, 9), (20, 9), (20, 20), (9, 20), (9, 9)]);
             line(&[(5, 15), (4, 15), (4, 4), (15, 4), (15, 5)]);

@@ -483,12 +483,20 @@ pub(crate) struct Editor {
     selected: Option<Area>,
     pressed_hover: Option<Area>,
     active: Option<usize>,
+    /// 贴图编辑时，完成会把标注画回原图，不再当作一次新的屏幕截图。
+    pub(crate) editing: bool,
     moving: Option<Moving>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
 }
 
 impl Editor {
+    pub(super) fn retarget(&mut self, width: i32, height: i32) {
+        self.screen = Area::new(0, 0, width, height);
+        self.selected = Some(self.screen);
+        self.result = Some(Action::Copy);
+    }
+
     pub fn new(width: i32, height: i32) -> Self {
         Self {
             screen: Area::new(0, 0, width, height),
@@ -518,6 +526,7 @@ impl Editor {
             selected: None,
             pressed_hover: None,
             active: None,
+            editing: false,
             moving: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -551,7 +560,7 @@ impl Editor {
         if self.tool != Tool::Picker {
             return false;
         }
-        self.tool = Tool::Select;
+        self.tool = if self.editing { Tool::Arrow } else { Tool::Select };
         self.sample = None;
         self.pick_notice = None;
         true
@@ -560,6 +569,10 @@ impl Editor {
     pub fn back(&mut self) {
         if self.draft.is_some() {
             self.cancel_drag();
+        } else if self.editing {
+            if !self.leave_picker() {
+                self.apply(Action::Cancel);
+            }
         } else if self.tool != Tool::Select {
             self.apply(Action::Tool(Tool::Select));
         } else if self.selected.take().is_some() {
@@ -768,6 +781,7 @@ impl Editor {
             return;
         }
         match action {
+            Action::Full if self.editing => self.selected = Some(self.screen),
             Action::Full => {
                 self.select_area(self.screen);
                 self.clear_marks();
@@ -825,6 +839,7 @@ impl Editor {
                 }
             }
             Action::MosaicBrush(brush) => self.mosaic_brush = brush,
+            Action::Tool(Tool::Select) if self.editing => {}
             Action::Tool(tool) if self.selected.is_some() => {
                 self.active = None;
                 self.wheel = Wheel::default();
@@ -840,6 +855,11 @@ impl Editor {
                 self.active = None;
                 self.sample = Some(self.cursor);
                 self.tool = Tool::Picker;
+            }
+            Action::Ocr if self.editing => {}
+            Action::Long if self.editing => {}
+            Action::Copy | Action::Stick | Action::Save if self.editing && self.selected.is_some() => {
+                self.result = Some(Action::Copy);
             }
             Action::Ocr if self.selected.is_some() => self.ocr_request = true,
             Action::Copy | Action::Stick | Action::Save | Action::Long

@@ -132,6 +132,51 @@ impl Frame {
         Ok(frame)
     }
 
+    pub(crate) fn from_bitmap(bitmap: &opaste::Bitmap) -> Result<Self, String> {
+        let width = bitmap.width as i32;
+        let height = bitmap.height as i32;
+        if bitmap.pixels.len() != width as usize * height as usize * 4 {
+            return Err("图片数据无效".into());
+        }
+        let image = Dib::new(width, height)?;
+        unsafe {
+            image
+                .bits
+                .copy_from_nonoverlapping(bitmap.pixels.as_ptr(), bitmap.pixels.len());
+        }
+        Self::new(image, 3)
+    }
+
+    pub(crate) fn view_bitmap(&self, src: RECT, width: i32, height: i32) -> Result<opaste::Bitmap, String> {
+        let dest = Dib::new(width, height)?;
+        unsafe {
+            SetStretchBltMode(dest.dc, if width > src.right - src.left { COLORONCOLOR } else { HALFTONE });
+            SetBrushOrgEx(dest.dc, 0, 0, null_mut());
+            if StretchBlt(
+                dest.dc,
+                0,
+                0,
+                width,
+                height,
+                self.image.dc,
+                src.left,
+                src.top,
+                (src.right - src.left).max(1),
+                (src.bottom - src.top).max(1),
+                SRCCOPY,
+            ) == 0
+                || GdiFlush() == 0
+            {
+                return Err("无法准备编辑画面".into());
+            }
+        }
+        Ok(opaste::Bitmap {
+            width: width as u32,
+            height: height as u32,
+            pixels: dest.pixels().to_vec(),
+        })
+    }
+
     #[cfg(test)]
     pub fn synthetic(width: i32, height: i32, pixels: &[u8]) -> Result<Self, String> {
         let image = Dib::new(width, height)?;
@@ -281,13 +326,20 @@ impl Frame {
             {
                 return false;
             }
-            let visible = editor.visible_area();
-            if !self.shade(visible) {
-                return false;
-            }
-            if let Some(area) = visible {
-                if !marks::draw(&self.buffer, area, editor, &self.image) {
+            // 贴图编辑不画截图遮罩和选区，避免画面出现缺口。
+            if editor.editing {
+                if !marks::draw(&self.buffer, editor.screen, editor, &self.image) {
                     return false;
+                }
+            } else {
+                let visible = editor.visible_area();
+                if !self.shade(visible) {
+                    return false;
+                }
+                if let Some(area) = visible {
+                    if !marks::draw(&self.buffer, area, editor, &self.image) {
+                        return false;
+                    }
                 }
             }
             overlays(dc);
@@ -356,6 +408,32 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_edit_first_frame_shows_the_panned_image_without_a_mask() {
+        let mut image = opaste::Bitmap {
+            width: 80,
+            height: 800,
+            pixels: vec![0; 80 * 800 * 4],
+        };
+        for pixel in image.pixels[80 * 640 * 4..].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[25, 70, 190, 255]);
+        }
+        let src = RECT { left: 0, top: 640, right: 80, bottom: 800 };
+        let view = Frame::from_bitmap(&image).unwrap().view_bitmap(src, 40, 80).unwrap();
+        let frame = Frame::from_bitmap(&view).unwrap();
+        let mut editor = Editor::new(40, 80);
+        editor.select_area(editor.screen);
+        editor.editing = true;
+        editor.tool = Tool::Arrow;
+        let target = Dib::new(40, 80).unwrap();
+        let dirty = RECT { left: 0, top: 0, right: 40, bottom: 80 };
+        unsafe {
+            assert!(frame.present(target.dc, dirty, &editor, |_| {}));
+            assert_ne!(GdiFlush(), 0);
+        }
+        assert!(target.pixels().chunks_exact(4).all(|p| p[..3] == [25, 70, 190]));
+    }
 
     #[test]
     fn only_the_completed_dirty_region_reaches_the_target() {
