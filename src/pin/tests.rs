@@ -268,6 +268,45 @@ fn disabled_automatic_ocr_still_allows_manual_selection() {
 }
 
 #[test]
+fn zooming_in_restores_the_original_instead_of_stretching_the_preview() {
+    let original = Bitmap {
+        width: 4,
+        height: 2,
+        pixels: vec![
+            10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255, 1, 2, 3, 255, 4,
+            5, 6, 255, 7, 8, 9, 255, 11, 12, 13, 255,
+        ],
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let png = encode(&original, &cancel).unwrap();
+    let thumb = preview(&png, (2, 1), &cancel).unwrap();
+    let picture = Picture {
+        original: (4, 2),
+        display: RefCell::new(Arc::new(thumb)),
+        enlarged: RefCell::new(None),
+        pan: Cell::new((0, 0)),
+        source: RefCell::new(Some(Arc::new(png))),
+        task: RefCell::new(None),
+        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        selection: RefCell::new(None),
+        selectable: Cell::new(false),
+        detecting: Cell::new(false),
+        intent: Cell::new(Intent::Detect),
+    };
+    let area = RECT {
+        left: 0,
+        top: 0,
+        right: 4,
+        bottom: 2,
+    };
+    assert!(picture.enlarging(area, 1.0));
+    picture.restore_original();
+    assert_eq!(picture.display_size(), (4, 2));
+    assert_eq!(picture.display.borrow().pixels, original.pixels);
+    assert!(picture.source.borrow().is_none());
+}
+
+#[test]
 fn note_child_routes_copy_to_the_parent() {
     let pin = create_hidden(
         Clip::Text("先复制一段文字".into()),

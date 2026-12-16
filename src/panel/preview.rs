@@ -144,6 +144,30 @@ impl State {
         self.text.replace(Some(text));
     }
 
+    fn paint_sharp(&self) {
+        unsafe {
+            let mut client = RECT::default();
+            if GetClientRect(self.hwnd, &mut client) == 0 {
+                return;
+            }
+            let area = self.area.get();
+            paint_preview(
+                &mut self.surface.borrow_mut(),
+                &self.image,
+                self.origin.get(),
+                (area.right - area.left, area.bottom - area.top),
+                (client.right, client.bottom),
+                true,
+            );
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+            );
+        }
+    }
+
     fn zoom(&self, delta: i16, screen: POINT) -> Option<RECT> {
         if self.hwnd.is_null() {
             return None;
@@ -193,37 +217,9 @@ impl State {
             );
             let width = laid.window.right - laid.window.left;
             let height = laid.window.bottom - laid.window.top;
-            // 窗口达到工作区上限后只更新像素。移动窗口可能重入绘制，不能跨调用借用缓冲区。
-            let resize = {
-                let surface = self.surface.borrow();
-                surface.width != width || surface.height != height
-            };
-            let replacement = if resize {
-                Some(paint::Surface::blank(width, height).ok()?)
-            } else {
-                None
-            };
-            if SetWindowPos(
-                self.hwnd,
-                null_mut(),
-                laid.window.left,
-                laid.window.top,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            ) == 0
-            {
+            if !ensure_surface(&self.surface, width, height) {
                 return None;
             }
-            if let Some(surface) = replacement {
-                self.surface.replace(surface);
-            }
-            paint_preview(
-                &mut self.surface.borrow_mut(),
-                &self.image,
-                laid.origin,
-                laid.shown,
-            );
             self.scale.set(scale);
             self.origin.set(laid.origin);
             self.area.set(RECT {
@@ -232,7 +228,34 @@ impl State {
                 right: laid.origin.0 + laid.shown.0,
                 bottom: laid.origin.1 + laid.shown.1,
             });
-            InvalidateRect(self.hwnd, null(), 0);
+            // 先画进缓冲区，再无闪烁地改窗口，避免边框先跳、画面后跟上。
+            paint_preview(
+                &mut self.surface.borrow_mut(),
+                &self.image,
+                laid.origin,
+                laid.shown,
+                (width, height),
+                false,
+            );
+            if SetWindowPos(
+                self.hwnd,
+                null_mut(),
+                laid.window.left,
+                laid.window.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOCOPYBITS,
+            ) == 0
+            {
+                return None;
+            }
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+            );
+            SetTimer(self.hwnd, SHARPEN, 140, None);
             Some(laid.window)
         }
     }
@@ -303,21 +326,40 @@ fn zoom_layout(
     }
 }
 
+const SHARPEN: usize = 1;
+
+fn ensure_surface(surface: &RefCell<paint::Surface>, width: i32, height: i32) -> bool {
+    let current = surface.borrow();
+    if current.width >= width && current.height >= height {
+        return true;
+    }
+    let width = ((width.max(current.width) * 5) / 4).max(width);
+    let height = ((height.max(current.height) * 5) / 4).max(height);
+    drop(current);
+    let Ok(next) = paint::Surface::blank(width, height) else {
+        return false;
+    };
+    surface.replace(next);
+    true
+}
+
 fn paint_preview(
     surface: &mut paint::Surface,
     image: &Bitmap,
     origin: (i32, i32),
     shown: (i32, i32),
+    view: (i32, i32),
+    smooth: bool,
 ) {
     unsafe {
         let bounds = RECT {
             left: 0,
             top: 0,
-            right: surface.width,
-            bottom: surface.height,
+            right: view.0,
+            bottom: view.1,
         };
         FillRect(surface.dc, &bounds, GetStockObject(WHITE_BRUSH));
-        paint::paint_scaled_image(surface.dc, image, origin, shown.0, shown.1);
+        paint::paint_scaled_image(surface.dc, image, origin, shown.0, shown.1, smooth);
         GdiFlush();
     }
 }
@@ -623,6 +665,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_CAPTURECHANGED => {
             state.dragging.set(false);
             state.moving.set(false);
+            0
+        }
+        WM_TIMER if wp == SHARPEN => {
+            KillTimer(hwnd, SHARPEN);
+            state.paint_sharp();
             0
         }
         WM_MOUSEWHEEL => {

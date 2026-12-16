@@ -1111,13 +1111,14 @@ pub(super) unsafe fn paint_scaled_image(
     origin: (i32, i32),
     width: i32,
     height: i32,
+    smooth: bool,
 ) {
     if width < 1 || height < 1 {
         return;
     }
-    // 先按周围像素平滑放大，再原样贴上，避免最近邻的颗粒和系统放大的发糊。
+    // 滚轮过程中直接拉伸，停稳后再平滑放大。每格都重算整张图会把预览卡成一顿一顿。
     let enlarged;
-    let image = if width > bitmap.width as i32 || height > bitmap.height as i32 {
+    let image = if smooth && (width > bitmap.width as i32 || height > bitmap.height as i32) {
         enlarged = bitmap.smooth_enlarge(width as u32, height as u32);
         &enlarged
     } else {

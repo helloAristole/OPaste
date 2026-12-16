@@ -408,7 +408,43 @@ impl Picture {
         (image.width as i32, image.height as i32)
     }
 
+    fn enlarging(&self, area: RECT, zoom: f64) -> bool {
+        let current = self.display_size();
+        if current == self.original {
+            return false;
+        }
+        let scaled = scaled_extent(self.original, zoom);
+        if scaled.0 <= area.right && scaled.1 <= area.bottom {
+            return area.right > current.0 || area.bottom > current.1;
+        }
+        let (ox, _) = self.original;
+        let src_w = ((area.right as f64 / zoom) * current.0 as f64 / ox as f64).ceil();
+        src_w < area.right as f64
+    }
+
+    /// 当前显示图比窗口粗时，从保存的原图换回来。过期的缩小任务不能再覆盖它。
+    fn restore_original(&self) {
+        if self.display_size() == self.original {
+            return;
+        }
+        let Some(png) = self.source.borrow().clone() else {
+            return;
+        };
+        self.cancel.store(true, Ordering::Relaxed);
+        let keep = AtomicBool::new(false);
+        let Some(bitmap) = preview(&png, self.original, &keep) else {
+            return;
+        };
+        self.display.replace(Arc::new(bitmap));
+        self.source.replace(None);
+        self.enlarged.replace(None);
+        self.cancel.store(false, Ordering::Relaxed);
+    }
+
     fn for_display(&self, width: i32, height: i32) -> Arc<Bitmap> {
+        if width > self.display_size().0 || height > self.display_size().1 {
+            self.restore_original();
+        }
         let image = self.display.borrow().clone();
         if width <= image.width as i32 && height <= image.height as i32 {
             return image;
@@ -438,6 +474,12 @@ impl Picture {
             };
             // 还原至原尺寸后，显示缓冲本身就是无损原图。
             let restored = (bitmap.width as i32, bitmap.height as i32) == self.original;
+            let incoming = (bitmap.width as i32, bitmap.height as i32);
+            let current = self.display_size();
+            // 用户已经放大并换回原图时，丢掉还在路上的缩小结果。
+            if incoming.0 < current.0 || incoming.1 < current.1 {
+                return false;
+            }
             self.source.replace((!restored).then_some(source));
             self.display.replace(Arc::new(bitmap));
             self.enlarged.replace(None);
@@ -568,11 +610,10 @@ unsafe fn draw_visible(
     image: &Bitmap,
     picture: &Picture,
     zoom: f64,
-    fast: bool,
 ) {
     let scaled = scaled_extent(picture.original, zoom);
     if scaled.0 <= area.right && scaled.1 <= area.bottom {
-        draw_image(dc, area, image, fast);
+        draw_image(dc, area, image);
         return;
     }
     // 只取窗口里看得到的原图区域，按当前比例绘制，避免把整张长图挤进屏幕。
@@ -595,10 +636,10 @@ unsafe fn draw_visible(
     if crisp && src_w < area.right {
         let crop = crop_bitmap(image, src_x, src_y, src_w, src_h);
         let shown = crop.smooth_enlarge(area.right as u32, area.bottom as u32);
-        draw_image(dc, area, &shown, fast);
+        draw_image(dc, area, &shown);
         return;
     }
-    draw_source(dc, area, image, src_x, src_y, src_w, src_h, crisp, fast);
+    draw_source(dc, area, image, src_x, src_y, src_w, src_h);
 }
 
 fn crop_bitmap(image: &Bitmap, x: i32, y: i32, width: i32, height: i32) -> Bitmap {
@@ -623,8 +664,6 @@ unsafe fn draw_source(
     src_y: i32,
     src_w: i32,
     src_h: i32,
-    crisp: bool,
-    fast: bool,
 ) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -638,7 +677,7 @@ unsafe fn draw_source(
         },
         ..Default::default()
     };
-    let mode = if fast || crisp { COLORONCOLOR } else { HALFTONE };
+    let mode = HALFTONE;
     SetStretchBltMode(dc, mode);
     if mode == HALFTONE {
         SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -660,7 +699,7 @@ unsafe fn draw_source(
     );
 }
 
-unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap, fast: bool) {
+unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -674,7 +713,7 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap, fast: bool) {
         ..Default::default()
     };
     let exact = area.right == image.width as i32 && area.bottom == image.height as i32;
-    let mode = if exact || fast { COLORONCOLOR } else { HALFTONE };
+    let mode = if exact { COLORONCOLOR } else { HALFTONE };
     SetStretchBltMode(dc, mode);
     if mode == HALFTONE {
         SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -698,7 +737,10 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap, fast: bool) {
 
 unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture, zoom: f64, fast: bool) {
     let scaled = scaled_extent(picture.original, zoom);
-    // 连续缩放时直接拉伸，不在窗口已经变大之后再做一次平滑放大。
+    // 缩略图被拉大就会糊。先换回原图，停稳后再做一次平滑放大。
+    if picture.enlarging(area, zoom) {
+        picture.restore_original();
+    }
     let image = if !fast && scaled.0 <= area.right && scaled.1 <= area.bottom {
         picture.for_display(area.right, area.bottom)
     } else {
@@ -707,17 +749,17 @@ unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture, zoom: f64, fast:
     let selection = picture.selection.borrow();
     let Some(text) = selection.as_ref().filter(|text| text.has_selection()) else {
         // 无标题栏和留白，整张图片直接覆盖客户区，绝不预先刷白。
-        draw_visible(dc, area, &image, picture, zoom, fast);
+        draw_visible(dc, area, &image, picture, zoom);
         return;
     };
     // 只有选词时才需要合成层，提交后立即释放，普通贴图不常驻第二份像素。
     let buffer = CreateCompatibleDC(dc);
     let bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
     if buffer.is_null() || bitmap.is_null() || SelectObject(buffer, bitmap).is_null() {
-        draw_visible(dc, area, &image, picture, zoom, fast);
+        draw_visible(dc, area, &image, picture, zoom);
         text.paint(dc, area);
     } else {
-        draw_visible(buffer, area, &image, picture, zoom, fast);
+        draw_visible(buffer, area, &image, picture, zoom);
         text.paint(buffer, area);
         BitBlt(dc, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
     }
