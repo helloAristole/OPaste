@@ -216,7 +216,7 @@ impl Tray {
     }
 
     pub fn display(&mut self, add: bool) -> Result<(), String> {
-        let text = format!("OPaste v{}", env!("CARGO_PKG_VERSION"));
+        let text = format!("OPaste v{} · 最新版本", env!("CARGO_PKG_VERSION"));
         let tip = wide(&text);
         self.data.szTip[..tip.len()].copy_from_slice(&tip);
         let icon = AppIcon::tray(self.listening)?;
