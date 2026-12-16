@@ -117,7 +117,7 @@ fn first_frame_covers_all_corners_and_highlight_stays_out_of_original() {
         assert!(!dc.is_null() && !buffer.is_null());
         SelectObject(dc, buffer);
         PatBlt(dc, 0, 0, 128, 64, WHITENESS);
-        paint_picture(dc, area, pic, 1.0);
+        paint_picture(dc, area, pic, 1.0, false);
         let color = 0x0f2355;
         for (x, y) in [(0, 0), (127, 0), (0, 63), (127, 63), (18, 16)] {
             assert_eq!(GetPixel(dc, x, y), color);
@@ -125,7 +125,7 @@ fn first_frame_covers_all_corners_and_highlight_stays_out_of_original() {
         let mut text = Selection::new(words(), pic.original);
         text.begin(POINT { x: 18, y: 16 }, area);
         pic.selection.replace(Some(text));
-        paint_picture(dc, area, pic, 1.0);
+        paint_picture(dc, area, pic, 1.0, false);
         assert_ne!(GetPixel(dc, 18, 16), color);
         assert_eq!(GetPixel(dc, 90, 16), color);
         assert_eq!(

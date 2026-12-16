@@ -33,8 +33,22 @@ try {
         foreach ($file in $files) { Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 }
     }
     $licenses | Set-Content -LiteralPath $notices -Encoding UTF8
+    $ocr = Join-Path $release 'opaste-ocr.exe'
+    $single = "target/opaste.exe"
+    Copy-Item -LiteralPath $exe -Destination $single -Force
+    $payload = [IO.File]::ReadAllBytes((Resolve-Path $ocr))
+    $stream = [IO.File]::Open((Resolve-Path $single), 'Append')
+    try {
+        $stream.Write($payload, 0, $payload.Length)
+        $length = [BitConverter]::GetBytes([uint64]$payload.Length)
+        $stream.Write($length, 0, $length.Length)
+        $magic = [Text.Encoding]::ASCII.GetBytes('OPASTEOCR')
+        $stream.Write($magic, 0, $magic.Length)
+    } finally {
+        $stream.Dispose()
+    }
     $archive = "target/OPaste-$version-win-x64-preview.zip"
-    $files = @($exe, (Join-Path $release 'opaste-ocr.exe'), 'docs/QuickStart.txt', $notices)
+    $files = @((Resolve-Path $single).Path, $ocr, 'docs/QuickStart.txt', $notices)
     Compress-Archive -LiteralPath $files -DestinationPath $archive -Force
     $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     "$hash  $(Split-Path $archive -Leaf)" | Set-Content "$archive.sha256" -Encoding ASCII

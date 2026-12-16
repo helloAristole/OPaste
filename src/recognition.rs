@@ -1,5 +1,6 @@
 //! 窗口只负责轮询。传图、读取结果和超时控制互不阻塞。
 use opaste::{Bitmap, OcrWord};
+use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -37,17 +38,12 @@ enum Event {
 
 impl Recognition {
     pub fn start(image: Bitmap) -> Result<Self, String> {
-        Self::start_with(image, TIMEOUT, || {
-            let path = std::env::current_exe()?.with_file_name("opaste-ocr.exe");
-            ocr_command(path).spawn()
-        })
+        let path = ocr_program()?;
+        Self::start_with(image, TIMEOUT, move || ocr_command(path).spawn())
     }
 
     pub fn start_layout(image: Arc<Bitmap>) -> Result<Self, String> {
-        let path = std::env::current_exe()
-            .map_err(|_| "无法定位识别程序")?
-            .with_file_name("opaste-ocr.exe");
-        Self::start_layout_at(image, path)
+        Self::start_layout_at(image, ocr_program()?)
     }
 
     pub(super) fn start_layout_at(image: Arc<Bitmap>, path: PathBuf) -> Result<Self, String> {
@@ -122,6 +118,53 @@ impl Recognition {
         self.result = None;
         Some(result)
     }
+}
+
+/// 开发构建使用旁边的识别程序。发给别人的单个 exe 末尾带有同一份程序，第一次识别时写到旁边。
+fn ocr_program() -> Result<PathBuf, String> {
+    let host = std::env::current_exe().map_err(|_| "无法定位主程序")?;
+    let beside = host.with_file_name("opaste-ocr.exe");
+    let bytes = std::fs::read(&host).map_err(|error| error.to_string())?;
+    let Some(embedded) = embedded_ocr(&bytes) else {
+        if beside.is_file() {
+            return Ok(beside);
+        }
+        return Err("找不到文字识别组件".into());
+    };
+    let digest = Sha256::digest(embedded);
+    if file_digest(&beside).as_deref() == Some(digest.as_slice()) {
+        return Ok(beside);
+    }
+    if std::fs::write(&beside, embedded).is_ok() {
+        return Ok(beside);
+    }
+    let fallback = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or("找不到本地应用数据目录")?
+        .join("OPaste")
+        .join("opaste-ocr.exe");
+    if let Some(parent) = fallback.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    if file_digest(&fallback).as_deref() != Some(digest.as_slice()) {
+        std::fs::write(&fallback, embedded).map_err(|error| error.to_string())?;
+    }
+    Ok(fallback)
+}
+
+fn embedded_ocr(exe: &[u8]) -> Option<&[u8]> {
+    if exe.len() < 17 || &exe[exe.len() - 9..] != b"OPASTEOCR" {
+        return None;
+    }
+    let len_at = exe.len() - 17;
+    let len = usize::try_from(u64::from_le_bytes(exe[len_at..len_at + 8].try_into().ok()?)).ok()?;
+    let start = len_at.checked_sub(len)?;
+    Some(&exe[start..len_at])
+}
+
+fn file_digest(path: &std::path::Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(bytes).to_vec())
 }
 
 fn ocr_command(path: PathBuf) -> Command {
@@ -276,4 +319,19 @@ fn create_job() -> Result<OwnedHandle, String> {
         return Err("无法设置识别进程退出策略".into());
     }
     Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::embedded_ocr;
+
+    #[test]
+    fn single_file_trailer_points_at_the_ocr_bytes() {
+        let mut bytes = b"MZ-host".to_vec();
+        bytes.extend_from_slice(b"ocr-bytes");
+        bytes.extend_from_slice(&9u64.to_le_bytes());
+        bytes.extend_from_slice(b"OPASTEOCR");
+        assert_eq!(embedded_ocr(&bytes), Some(&b"ocr-bytes"[..]));
+        assert_eq!(embedded_ocr(b"MZ-host"), None);
+    }
 }

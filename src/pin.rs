@@ -302,9 +302,12 @@ unsafe fn layout(hwnd: HWND, pin: &Pin, suggested: Option<RECT>, initial: bool) 
             picture
                 .pan
                 .set(clamp_pan(picture.pan.get(), scaled, size));
-            let target = zoom_size(picture.original, zoom, picture.original);
-            if target != picture.display_size() || picture.task.borrow().is_some() {
-                SetTimer(hwnd, RESAMPLE, 100, None);
+            // 滚轮过程中只拉伸现有画面。松手后再重采样，避免窗口先变、图片后补。
+            if initial {
+                let target = zoom_size(picture.original, zoom, picture.original);
+                if target != picture.display_size() || picture.task.borrow().is_some() {
+                    SetTimer(hwnd, RESAMPLE, 100, None);
+                }
             }
             size
         }
@@ -345,7 +348,7 @@ unsafe fn layout(hwnd: HWND, pin: &Pin, suggested: Option<RECT>, initial: bool) 
         rect.top,
         rect.right - rect.left,
         rect.bottom - rect.top,
-        SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
     ) == 0
         || pin.closed.get()
     {
@@ -354,7 +357,17 @@ unsafe fn layout(hwnd: HWND, pin: &Pin, suggested: Option<RECT>, initial: bool) 
     if let Content::Note(note) = &pin.content {
         note.layout(hwnd, pin.zoom.get());
     }
-    InvalidateRect(hwnd, null(), 0);
+    // 尺寸已经改完，但还没呈现。先把新画面画进窗口，再移动外发光。
+    if RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE | RDW_ALLCHILDREN,
+    ) != 0
+        && !pin.closed.get()
+    {
+        pin.glow.sync(hwnd, pin.opacity.get(), glow_edge(&pin));
+    }
     true
 }
 
@@ -549,10 +562,17 @@ pub(super) fn preview(bytes: &[u8], target: Size, cancel: &AtomicBool) -> Option
     })
 }
 
-unsafe fn draw_visible(dc: HDC, area: RECT, image: &Bitmap, picture: &Picture, zoom: f64) {
+unsafe fn draw_visible(
+    dc: HDC,
+    area: RECT,
+    image: &Bitmap,
+    picture: &Picture,
+    zoom: f64,
+    fast: bool,
+) {
     let scaled = scaled_extent(picture.original, zoom);
     if scaled.0 <= area.right && scaled.1 <= area.bottom {
-        draw_image(dc, area, image);
+        draw_image(dc, area, image, fast);
         return;
     }
     // 只取窗口里看得到的原图区域，按当前比例绘制，避免把整张长图挤进屏幕。
@@ -575,10 +595,10 @@ unsafe fn draw_visible(dc: HDC, area: RECT, image: &Bitmap, picture: &Picture, z
     if crisp && src_w < area.right {
         let crop = crop_bitmap(image, src_x, src_y, src_w, src_h);
         let shown = crop.smooth_enlarge(area.right as u32, area.bottom as u32);
-        draw_image(dc, area, &shown);
+        draw_image(dc, area, &shown, fast);
         return;
     }
-    draw_source(dc, area, image, src_x, src_y, src_w, src_h, crisp);
+    draw_source(dc, area, image, src_x, src_y, src_w, src_h, crisp, fast);
 }
 
 fn crop_bitmap(image: &Bitmap, x: i32, y: i32, width: i32, height: i32) -> Bitmap {
@@ -604,6 +624,7 @@ unsafe fn draw_source(
     src_w: i32,
     src_h: i32,
     crisp: bool,
+    fast: bool,
 ) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -617,7 +638,7 @@ unsafe fn draw_source(
         },
         ..Default::default()
     };
-    let mode = if crisp { COLORONCOLOR } else { HALFTONE };
+    let mode = if fast || crisp { COLORONCOLOR } else { HALFTONE };
     SetStretchBltMode(dc, mode);
     if mode == HALFTONE {
         SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -639,7 +660,7 @@ unsafe fn draw_source(
     );
 }
 
-unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
+unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap, fast: bool) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -653,7 +674,7 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
         ..Default::default()
     };
     let exact = area.right == image.width as i32 && area.bottom == image.height as i32;
-    let mode = if exact { COLORONCOLOR } else { HALFTONE };
+    let mode = if exact || fast { COLORONCOLOR } else { HALFTONE };
     SetStretchBltMode(dc, mode);
     if mode == HALFTONE {
         SetBrushOrgEx(dc, 0, 0, null_mut());
@@ -675,9 +696,10 @@ unsafe fn draw_image(dc: HDC, area: RECT, image: &Bitmap) {
     );
 }
 
-unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture, zoom: f64) {
+unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture, zoom: f64, fast: bool) {
     let scaled = scaled_extent(picture.original, zoom);
-    let image = if scaled.0 <= area.right && scaled.1 <= area.bottom {
+    // 连续缩放时直接拉伸，不在窗口已经变大之后再做一次平滑放大。
+    let image = if !fast && scaled.0 <= area.right && scaled.1 <= area.bottom {
         picture.for_display(area.right, area.bottom)
     } else {
         picture.display.borrow().clone()
@@ -685,17 +707,17 @@ unsafe fn paint_picture(dc: HDC, area: RECT, picture: &Picture, zoom: f64) {
     let selection = picture.selection.borrow();
     let Some(text) = selection.as_ref().filter(|text| text.has_selection()) else {
         // 无标题栏和留白，整张图片直接覆盖客户区，绝不预先刷白。
-        draw_visible(dc, area, &image, picture, zoom);
+        draw_visible(dc, area, &image, picture, zoom, fast);
         return;
     };
     // 只有选词时才需要合成层，提交后立即释放，普通贴图不常驻第二份像素。
     let buffer = CreateCompatibleDC(dc);
     let bitmap = CreateCompatibleBitmap(dc, area.right, area.bottom);
     if buffer.is_null() || bitmap.is_null() || SelectObject(buffer, bitmap).is_null() {
-        draw_visible(dc, area, &image, picture, zoom);
+        draw_visible(dc, area, &image, picture, zoom, fast);
         text.paint(dc, area);
     } else {
-        draw_visible(buffer, area, &image, picture, zoom);
+        draw_visible(buffer, area, &image, picture, zoom, fast);
         text.paint(buffer, area);
         BitBlt(dc, 0, 0, area.right, area.bottom, buffer, 0, 0, SRCCOPY);
     }
@@ -715,7 +737,13 @@ unsafe fn paint(hwnd: HWND, pin: &Pin) {
     if !dc.is_null() && area.right > 0 && area.bottom > 0 {
         match &pin.content {
             Content::Picture(picture) => {
-                paint_picture(dc, area, picture, pin.zoom.get());
+                paint_picture(
+                    dc,
+                    area,
+                    picture,
+                    pin.zoom.get(),
+                    pin.zoom_until.get().is_some(),
+                );
                 paint_zoom(dc, area, pin);
             }
             Content::Note(_) => {
@@ -731,7 +759,6 @@ fn show_zoom(hwnd: HWND, pin: &Pin) {
         .set(Some(std::time::Instant::now() + std::time::Duration::from_millis(900)));
     unsafe {
         SetTimer(hwnd, ZOOM_BADGE, 900, None);
-        InvalidateRect(hwnd, null(), 0);
     }
 }
 
@@ -1028,7 +1055,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_PAINT => paint(hwnd, &pin),
         WM_WINDOWPOSCHANGED => {
             let result = DefWindowProcW(hwnd, msg, wp, lp);
-            if !pin.closed.get() {
+            // 缩放自己先画完再移动发光。拖动没有这面标志，发光仍要跟着走。
+            let flags = unsafe { &*(lp as *const WINDOWPOS) }.flags;
+            if !pin.closed.get() && flags & SWP_NOREDRAW == 0 {
                 pin.glow.sync(hwnd, pin.opacity.get(), glow_edge(&pin));
             }
             return result;
@@ -1125,7 +1154,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 pin.zoom.set(new);
                 show_zoom(hwnd, &pin);
                 layout(hwnd, &pin, None, false);
-                UpdateWindow(hwnd);
             }
         }
         WM_KEYDOWN => {
@@ -1169,7 +1197,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_TIMER if wp == ZOOM_BADGE => {
             KillTimer(hwnd, ZOOM_BADGE);
             pin.zoom_until.set(None);
+            if let Content::Picture(picture) = &pin.content {
+                let target = zoom_size(picture.original, pin.zoom.get(), picture.original);
+                if target != picture.display_size() || picture.task.borrow().is_some() {
+                    SetTimer(hwnd, RESAMPLE, 1, None);
+                }
+            }
             InvalidateRect(hwnd, null(), 0);
+            UpdateWindow(hwnd);
         }
         WM_TIMER if wp == RESAMPLE => {
             if let Content::Picture(picture) = &pin.content {

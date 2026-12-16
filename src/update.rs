@@ -66,24 +66,23 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
         return Err("更新地址不属于 OPaste 的发布页".into());
     }
     let bytes = fetch(&offer.url, MAX_PACKAGE)?;
-    if bytes.len() < 4 || bytes[..4] != *b"PK\x03\x04" {
-        return Err("下载到的不是压缩包".into());
+    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
+        return Err("下载到的不是可执行程序".into());
     }
     let root = std::env::temp_dir().join("opaste-update");
     if root.exists() {
         fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
     }
     fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let package = root.join("package.zip");
+    let package = root.join("opaste.exe");
     fs::write(&package, &bytes).map_err(|e| e.to_string())?;
-    let install = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .ok_or("无法确定程序所在目录")?
-        .to_owned();
+    let destination = std::env::current_exe().map_err(|e| e.to_string())?;
     let script = root.join("apply.ps1");
-    fs::write(&script, script_text(&package, &root.join("files"), &install, std::process::id()))
-        .map_err(|e| e.to_string())?;
+    fs::write(
+        &script,
+        script_text(&package, &destination, std::process::id()),
+    )
+    .map_err(|e| e.to_string())?;
     std::process::Command::new("powershell.exe")
         .args([
             "-NoProfile",
@@ -103,33 +102,20 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
     Ok(())
 }
 
-fn script_text(package: &Path, stage: &Path, install: &Path, pid: u32) -> String {
-    // 只按压缩包根目录里的两个固定文件名解压，忽略其余路径。
+fn script_text(package: &Path, destination: &Path, pid: u32) -> String {
+    // 当前进程退出后直接覆盖原来的 exe，再把它打开。
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          try {{\n\
            while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 300 }}\n\
-           Add-Type -AssemblyName System.IO.Compression.FileSystem\n\
-           $dest = {install}\n\
-           $stage = {stage}\n\
-           New-Item -ItemType Directory -Path $stage | Out-Null\n\
-           $zip = [System.IO.Compression.ZipFile]::OpenRead({package})\n\
-           try {{\n\
-             foreach ($name in 'opaste.exe','opaste-ocr.exe') {{\n\
-               $entry = $zip.Entries | Where-Object {{ $_.FullName -eq $name }} | Select-Object -First 1\n\
-               if (-not $entry) {{ throw \"missing $name\" }}\n\
-               [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $stage $name), $true)\n\
-               Copy-Item -LiteralPath (Join-Path $stage $name) -Destination (Join-Path $dest $name) -Force\n\
-             }}\n\
-           }} finally {{ $zip.Dispose() }}\n\
-           Start-Process -FilePath (Join-Path $dest 'opaste.exe')\n\
+           Copy-Item -LiteralPath {package} -Destination {destination} -Force\n\
+           Start-Process -FilePath {destination}\n\
          }} catch {{\n\
            $_ | Out-File -FilePath (Join-Path $env:TEMP 'opaste-update.log')\n\
          }}\n",
         pid = pid,
-        install = ps_literal(install),
-        stage = ps_literal(stage),
         package = ps_literal(package),
+        destination = ps_literal(destination),
     )
 }
 
@@ -336,7 +322,7 @@ fn offer_from_tag(tag: &str, current: &str) -> Option<Offer> {
     }
     let version = tag.trim_start_matches('v');
     let url = format!(
-        "https://github.com/helloAristole/OPaste/releases/download/{tag}/OPaste-{version}-win-x64.zip"
+        "https://github.com/helloAristole/OPaste/releases/download/{tag}/opaste.exe"
     );
     allowed_download(&url, tag).then_some(Offer {
         version: version.to_string(),
@@ -352,12 +338,7 @@ fn allowed_download(url: &str, tag: &str) -> bool {
     let Some((found, name)) = rest.split_once('/') else {
         return false;
     };
-    found == tag
-        && !rest[found.len() + 1..].contains('/')
-        && name.starts_with("OPaste-")
-        && name.ends_with("-win-x64.zip")
-        && !name.contains("..")
-        && !name.contains('\\')
+    found == tag && name == "opaste.exe"
 }
 
 fn newer(latest: &str, current: &str) -> bool {
@@ -387,7 +368,7 @@ mod tests {
     fn only_a_newer_official_package_is_offered() {
         let offer = offer_from_tag("v0.5.2", "0.5.1").unwrap();
         assert_eq!(offer.version, "0.5.2");
-        assert!(offer.url.ends_with("/v0.5.2/OPaste-0.5.2-win-x64.zip"));
+        assert!(offer.url.ends_with("/v0.5.2/opaste.exe"));
         assert!(offer_from_tag("v0.5.2", "0.5.2").is_none());
         assert!(offer_from_tag("v0.5.2", "0.6.0").is_none());
         assert_eq!(
