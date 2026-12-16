@@ -222,6 +222,7 @@ impl State {
             }
             self.scale.set(scale);
             self.origin.set(laid.origin);
+            store_scale(scale);
             self.area.set(RECT {
                 left: laid.origin.0,
                 top: laid.origin.1,
@@ -403,6 +404,73 @@ impl Drop for Preview {
     }
 }
 
+thread_local! {
+    static SAVED_SCALE: Cell<Option<f64>> = const { Cell::new(None) };
+    static SCALE_FILE: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn load_scale(dir: &std::path::Path) {
+    let path = dir.join("preview-scale.txt");
+    let saved = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|scale| (0.05..=8.0).contains(scale));
+    SAVED_SCALE.set(saved);
+    SCALE_FILE.with(|file| *file.borrow_mut() = Some(path));
+}
+
+fn saved_scale() -> Option<f64> {
+    SAVED_SCALE.get()
+}
+
+fn store_scale(scale: f64) {
+    if !(0.05..=8.0).contains(&scale) {
+        return;
+    }
+    SAVED_SCALE.set(Some(scale));
+    SCALE_FILE.with(|file| {
+        if let Some(path) = file.borrow().as_ref() {
+            let _ = std::fs::write(path, format!("{scale}\n"));
+        }
+    });
+}
+
+fn opening_layout(
+    fit: RECT,
+    padding: i32,
+    fit_scale: f64,
+    image: (i32, i32),
+    work: RECT,
+    saved: Option<f64>,
+) -> (RECT, (i32, i32), (i32, i32), f64) {
+    let max_side = image.0.max(image.1).max(1) as f64;
+    let max_scale = 8.0_f64.min(12_000.0 / max_side).max(fit_scale);
+    let scale = saved
+        .unwrap_or(fit_scale)
+        .clamp(fit_scale * 0.25, max_scale);
+    let shown = (
+        ((fit.right - fit.left - 2 * padding).max(1)) as i32,
+        ((fit.bottom - fit.top - 2 * padding).max(1)) as i32,
+    );
+    if (scale - fit_scale).abs() < 0.02 {
+        return (fit, (padding, padding), shown, fit_scale);
+    }
+    let center = POINT {
+        x: (fit.left + fit.right) / 2,
+        y: (fit.top + fit.bottom) / 2,
+    };
+    let laid = zoom_layout(
+        scale,
+        image,
+        (image.0 as f64 / 2.0, image.1 as f64 / 2.0),
+        center,
+        work,
+        padding,
+    );
+    (laid.window, laid.origin, laid.shown, scale)
+}
+
 fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -> (RECT, i32, f64) {
     let px = |n| (n * dpi + 48) / 96;
     let gap = px(10);
@@ -530,11 +598,21 @@ impl Preview {
             let dpi = GetDpiForWindow(owner).max(96) as i32;
             card.left += panel.left;
             card.right += panel.left;
-            let (r, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
+            let (fit, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
+            let original = (image.width as i32, image.height as i32);
+            let (r, origin, shown, scale) =
+                opening_layout(fit, padding, fit_scale, original, info.rcWork, saved_scale());
             let width = r.right - r.left;
             let height = r.bottom - r.top;
-            let original = (image.width as i32, image.height as i32);
-            let surface = paint::Surface::preview(&image, width, height, padding)?;
+            let mut surface = paint::Surface::blank(width, height)?;
+            paint_preview(
+                &mut surface,
+                &image,
+                origin,
+                shown,
+                (width, height),
+                scale > fit_scale + 0.02,
+            );
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
                 lpszClassName: w!("OPaste.History.Preview"),
@@ -567,13 +645,13 @@ impl Preview {
                 surface: RefCell::new(surface),
                 image: Arc::new(image),
                 area: Cell::new(RECT {
-                    left: padding,
-                    top: padding,
-                    right: width - padding,
-                    bottom: height - padding,
+                    left: origin.0,
+                    top: origin.1,
+                    right: origin.0 + shown.0,
+                    bottom: origin.1 + shown.1,
                 }),
-                scale: Cell::new(fit_scale),
-                origin: Cell::new((padding, padding)),
+                scale: Cell::new(scale),
+                origin: Cell::new(origin),
                 padding,
                 fit_scale,
                 wheel: Cell::new(0),
@@ -793,6 +871,28 @@ mod tests {
         drop(state);
         assert!(target.closed());
         target.complete(Ok(vec![word(0, "过期")]));
+    }
+
+    #[test]
+    fn remembered_scale_reopens_larger_than_the_fitted_preview() {
+        let fit = RECT {
+            left: 100,
+            top: 100,
+            right: 220,
+            bottom: 160,
+        };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 1000,
+        };
+        let (_, _, shown, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, Some(2.0));
+        assert!((scale - 2.0).abs() < 0.01);
+        assert_eq!(shown, (400, 200));
+        let (_, _, fitted, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, None);
+        assert!((scale - 0.5).abs() < 0.01);
+        assert_eq!(fitted, (108, 48));
     }
 
     #[test]

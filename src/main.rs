@@ -193,6 +193,7 @@ impl App {
         let history = History::open(dir, config.limits)?;
         let writer = Writer::start(History::open(dir, config.limits)?, tray.hwnd)?;
         panel::load_panel_size(dir);
+        panel::load_preview_scale(dir);
         Ok(Self {
             panel: None,
             preferences: None,

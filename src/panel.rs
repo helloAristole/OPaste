@@ -481,16 +481,13 @@ impl Window {
         }
         self.view.hover = hit;
         if let Some(preview) = &self.preview {
-            if hit
-                .row()
-                .is_some_and(|i| self.view.rows[i].id == preview.id)
+            if hit == Hit::Nothing
+                || hit
+                    .row()
+                    .is_some_and(|i| self.view.rows[i].id == preview.id)
             {
+                // 鼠标离开后预览留在原地，回到这张图时仍是刚才的大小。
                 unsafe { KillTimer(self.hwnd, HIDE_PREVIEW) };
-                self.redraw();
-                return;
-            }
-            // 留出穿过卡片边距的时间，回到同一张图时不重新解码。
-            if hit == Hit::Nothing && unsafe { SetTimer(self.hwnd, HIDE_PREVIEW, 250, None) } != 0 {
                 self.redraw();
                 return;
             }
@@ -713,15 +710,7 @@ impl Window {
             WM_TIMER if msg.wParam == SEARCH => self.search(db)?,
             WM_TIMER if msg.wParam == PREVIEW => self.show_preview(db)?,
             WM_TIMER if msg.wParam == HIDE_PREVIEW => {
-                // 离开面板后收不到移动消息，只在这段时间检查鼠标是否还在大图上。
-                if self.view.hover == Hit::Nothing {
-                    let mut cursor = POINT::default();
-                    if unsafe { GetCursorPos(&mut cursor) } == 0
-                        || !self.preview.as_ref().is_some_and(|p| p.contains(cursor))
-                    {
-                        self.dismiss_preview();
-                    }
-                }
+                unsafe { KillTimer(self.hwnd, HIDE_PREVIEW) };
             }
             WM_MOUSEMOVE if msg.hwnd == self.hwnd => {
                 self.hover(self.hit(msg.lParam));
@@ -1050,6 +1039,10 @@ pub(super) fn remember_panel_size(width: i32, height: i32, dpi: i32) {
         return;
     }
     PANEL_SIZE.set(Some((width, height, dpi)));
+}
+
+pub(crate) fn load_preview_scale(dir: &Path) {
+    preview::load_scale(dir);
 }
 
 fn save_panel_size(width: i32, height: i32, dpi: i32) {
