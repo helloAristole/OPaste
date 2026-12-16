@@ -1,14 +1,20 @@
 //! 只从本仓库的 GitHub Release 更新两个程序文件。下载前核对地址，替换前先退出当前进程。
+use std::cell::RefCell;
 use std::fs;
 use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use opaste::wide;
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const FOUND: u32 = WM_APP + 5;
@@ -74,7 +80,14 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
     if !allowed_download(&offer.url, &format!("v{}", offer.version)) {
         return Err("更新地址不属于 OPaste 的发布页".into());
     }
-    let bytes = fetch(&offer.url, MAX_PACKAGE)?;
+    let progress = Progress::open(&offer.version);
+    let bytes = match fetch(&offer.url, MAX_PACKAGE, |read, total| {
+        progress.download(read, total);
+    }) {
+        Ok(bytes) => bytes,
+        Err(error) => return Err(error),
+    };
+    progress.install();
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("下载到的不是可执行程序".into());
     }
@@ -108,6 +121,8 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("无法启动更新：{e}"))?;
+    // 窗口留到进程退出，替换期间仍能看到“正在重新打开”。
+    std::mem::forget(progress);
     Ok(())
 }
 
@@ -143,12 +158,16 @@ fn ps_literal(path: &Path) -> String {
 }
 
 fn locate(url: &str) -> Result<(u32, String), String> {
-    let (code, landed, _) = exchange(url, false, 0)?;
+    let (code, landed, _) = exchange(url, false, 0, |_, _| {})?;
     Ok((code, landed))
 }
 
-fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let (code, _, body) = exchange(url, true, limit)?;
+fn fetch(
+    url: &str,
+    limit: usize,
+    progress: impl FnMut(usize, Option<u64>),
+) -> Result<Vec<u8>, String> {
+    let (code, _, body) = exchange(url, true, limit, progress)?;
     if code == 403 || code == 429 {
         return Err("GitHub 暂时限制了下载，请过一会儿再试".into());
     }
@@ -158,7 +177,12 @@ fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-fn exchange(url: &str, read_body: bool, limit: usize) -> Result<(u32, String, Vec<u8>), String> {
+fn exchange(
+    url: &str,
+    read_body: bool,
+    limit: usize,
+    mut progress: impl FnMut(usize, Option<u64>),
+) -> Result<(u32, String, Vec<u8>), String> {
     let target = https_target(url)?;
     unsafe {
         let session = Handle(WinHttpOpen(
@@ -238,6 +262,8 @@ fn exchange(url: &str, read_body: bool, limit: usize) -> Result<(u32, String, Ve
         if !read_body {
             return Ok((code, landed, body));
         }
+        let total = content_length(request.0);
+        progress(0, total);
         loop {
             let mut chunk = [0u8; 8192];
             let mut read = 0u32;
@@ -257,6 +283,7 @@ fn exchange(url: &str, read_body: bool, limit: usize) -> Result<(u32, String, Ve
             if body.len() > limit {
                 return Err("更新内容超出预期大小".into());
             }
+            progress(body.len(), total);
         }
         Ok((code, landed, body))
     }
@@ -377,6 +404,301 @@ fn version_parts(text: &str) -> Option<[u32; 3]> {
         return None;
     }
     Some([major, minor, patch])
+}
+
+fn content_length(request: *mut core::ffi::c_void) -> Option<u64> {
+    unsafe {
+        let mut buffer = [0u16; 32];
+        let mut len = (buffer.len() * 2) as u32;
+        let mut index = 0u32;
+        if WinHttpQueryHeaders(
+            request,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            null(),
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            &mut index,
+        ) == 0
+        {
+            return None;
+        }
+        let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+        String::from_utf16_lossy(&buffer[..end]).trim().parse().ok()
+    }
+}
+
+struct View {
+    title: String,
+    detail: String,
+    percent: Option<u8>,
+}
+
+struct Progress {
+    hwnd: HWND,
+    view: Rc<RefCell<View>>,
+}
+
+impl Progress {
+    fn open(version: &str) -> Self {
+        let view = Rc::new(RefCell::new(View {
+            title: format!("正在更新到 v{version}"),
+            detail: format!("正在连接，准备下载 v{version}"),
+            percent: None,
+        }));
+        let hwnd = unsafe { open_progress(Rc::as_ptr(&view)) };
+        let progress = Self { hwnd, view };
+        progress.paint();
+        progress
+    }
+
+    fn download(&self, read: usize, total: Option<u64>) {
+        let percent = total.and_then(|total| {
+            if total == 0 {
+                None
+            } else {
+                Some(((read as u64 * 100) / total).min(100) as u8)
+            }
+        });
+        let detail = match (percent, total) {
+            (Some(percent), _) => format!("正在下载  {percent}%"),
+            (None, _) => format!("正在下载  {}", size_text(read)),
+        };
+        self.set(detail, percent);
+    }
+
+    fn install(&self) {
+        self.set("下载完成，正在替换并重新打开".to_string(), Some(100));
+    }
+
+    fn set(&self, detail: String, percent: Option<u8>) {
+        {
+            let mut view = self.view.borrow_mut();
+            if view.detail == detail && view.percent == percent {
+                return;
+            }
+            view.detail = detail;
+            view.percent = percent;
+        }
+        self.paint();
+    }
+
+    fn paint(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+            UpdateWindow(self.hwnd);
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if !self.hwnd.is_null() {
+            unsafe {
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn size_text(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{} KB", (bytes / 1024).max(1))
+    }
+}
+
+unsafe fn open_progress(view: *const RefCell<View>) -> HWND {
+    let class = wide("OPaste.Update");
+    let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(progress_proc),
+        hInstance: instance,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        lpszClassName: class.as_ptr(),
+        ..Default::default()
+    };
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return null_mut();
+    }
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        class.as_ptr(),
+        wide("正在更新").as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        360,
+        118,
+        null_mut(),
+        null_mut(),
+        instance,
+        null(),
+    );
+    if hwnd.is_null() {
+        return null_mut();
+    }
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, view as isize);
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let width = 360 * dpi / 96;
+    let height = 118 * dpi / 96;
+    let mut cursor = POINT::default();
+    GetCursorPos(&mut cursor);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let work = if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+    {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }
+    };
+    SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        work.left + (work.right - work.left - width) / 2,
+        work.top + (work.bottom - work.top - height) / 2,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    hwnd
+}
+
+unsafe extern "system" fn progress_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    if msg != WM_PAINT {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    let view = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<View>;
+    let mut ps = PAINTSTRUCT::default();
+    let dc = BeginPaint(hwnd, &mut ps);
+    if let Some(view) = view.as_ref().and_then(|view| view.try_borrow().ok()) {
+        paint_progress(dc, hwnd, &view);
+    }
+    EndPaint(hwnd, &ps);
+    0
+}
+
+unsafe fn paint_progress(dc: HDC, hwnd: HWND, view: &View) {
+    let mut area = RECT::default();
+    GetClientRect(hwnd, &mut area);
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    let px = |n: i32| n * dpi / 96;
+    let saved = SaveDC(dc);
+    SetDCBrushColor(dc, 0xf4f1ee);
+    FillRect(dc, &area, GetStockObject(DC_BRUSH));
+    let font = CreateFontW(
+        -px(16),
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        wide("Microsoft YaHei UI").as_ptr(),
+    );
+    if !font.is_null() {
+        SelectObject(dc, font);
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, 0x30241c);
+    let mut title = RECT {
+        left: px(22),
+        top: px(18),
+        right: area.right - px(22),
+        bottom: px(44),
+    };
+    DrawTextW(
+        dc,
+        wide(&view.title).as_ptr(),
+        -1,
+        &mut title,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    if !font.is_null() {
+        DeleteObject(font);
+    }
+    let detail_font = CreateFontW(
+        -px(13),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY as u32,
+        0,
+        wide("Microsoft YaHei UI").as_ptr(),
+    );
+    if !detail_font.is_null() {
+        SelectObject(dc, detail_font);
+    }
+    SetTextColor(dc, 0x6b645f);
+    let mut detail = RECT {
+        left: px(22),
+        top: px(46),
+        right: area.right - px(22),
+        bottom: px(70),
+    };
+    DrawTextW(
+        dc,
+        wide(&view.detail).as_ptr(),
+        -1,
+        &mut detail,
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+    let bar = RECT {
+        left: px(22),
+        top: px(82),
+        right: area.right - px(22),
+        bottom: px(90),
+    };
+    SetDCBrushColor(dc, 0xe4ddd6);
+    FillRect(dc, &bar, GetStockObject(DC_BRUSH));
+    let span = (bar.right - bar.left).max(1);
+    let filled = match view.percent {
+        Some(percent) => span * i32::from(percent) / 100,
+        None => span / 3,
+    };
+    if filled > 0 {
+        let done = RECT {
+            left: bar.left,
+            top: bar.top,
+            right: bar.left + filled.min(span),
+            bottom: bar.bottom,
+        };
+        SetDCBrushColor(dc, 0x188aff);
+        FillRect(dc, &done, GetStockObject(DC_BRUSH));
+    }
+    if !detail_font.is_null() {
+        DeleteObject(detail_font);
+    }
+    if saved != 0 {
+        RestoreDC(dc, saved);
+    }
 }
 
 #[cfg(test)]
