@@ -112,26 +112,25 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
 }
 
 fn script_text(package: &Path, destination: &Path, pid: u32) -> String {
-    // 进程刚退出时文件可能仍被占用，多试几次再打开新程序。
+    // 不用 Get-Process -Id：进程退出后它会直接报错，更新就停在半路，窗口也不会再打开。
     format!(
-        "$ErrorActionPreference = 'Stop'\n\
-         try {{\n\
-           while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 300 }}\n\
-           $copied = $false\n\
-           for ($i = 0; $i -lt 40; $i++) {{\n\
-             try {{\n\
-               Copy-Item -LiteralPath {package} -Destination {destination} -Force\n\
-               $copied = $true\n\
-               break\n\
-             }} catch {{ Start-Sleep -Milliseconds 250 }}\n\
-           }}\n\
-           if (-not $copied) {{ throw '无法替换正在使用的程序' }}\n\
+        "$ErrorActionPreference = 'Continue'\n\
+         while (Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq {pid} }}) {{\n\
+           Start-Sleep -Milliseconds 300\n\
+         }}\n\
+         $copied = $false\n\
+         for ($i = 0; $i -lt 40; $i++) {{\n\
+           try {{\n\
+             Copy-Item -LiteralPath {package} -Destination {destination} -Force -ErrorAction Stop\n\
+             $copied = $true\n\
+             break\n\
+           }} catch {{ Start-Sleep -Milliseconds 250 }}\n\
+         }}\n\
+         if ($copied) {{\n\
            Start-Process -FilePath {destination}\n\
-         }} catch {{\n\
-           $_ | Out-File -FilePath (Join-Path $env:TEMP 'opaste-update.log')\n\
-           Add-Type -AssemblyName System.Windows.Forms\n\
-           [System.Windows.Forms.MessageBox]::Show([string]$_.Exception.Message, 'OPaste')\n\
-           if (Test-Path -LiteralPath {destination}) {{ Start-Process -FilePath {destination} }}\n\
+         }} elseif (Test-Path -LiteralPath {destination}) {{\n\
+           Start-Process -FilePath {destination}\n\
+           '无法替换正在使用的程序' | Out-File -FilePath (Join-Path $env:TEMP 'opaste-update.log')\n\
          }}\n",
         pid = pid,
         package = ps_literal(package),
