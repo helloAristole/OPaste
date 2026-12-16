@@ -420,7 +420,13 @@ impl App {
             }
         }
         let Some(offer) = self.update_offer.clone() else {
-            tray::message("当前已是最新版本。", MB_ICONINFORMATION);
+            tray::message(
+                &format!(
+                    "没有发现新版本。当前是 v{}。",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                MB_ICONINFORMATION,
+            );
             return Ok(());
         };
         let question = format!(

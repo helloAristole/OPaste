@@ -14,6 +14,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const FOUND: u32 = WM_APP + 5;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const LATEST: &str = "https://github.com/helloAristole/OPaste/releases/latest";
+
+fn latest_url() -> String {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_secs())
+        .unwrap_or(0);
+    format!("{LATEST}?t={stamp}")
+}
 const MAX_PACKAGE: usize = 32 * 1024 * 1024;
 
 static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
@@ -47,7 +55,8 @@ pub fn take() -> Option<Offer> {
 
 pub fn available() -> Result<Option<Offer>, String> {
     // 发布页的跳转地址里就有版本号。不走 GitHub API，避免和同一网络里的其他请求共用每小时 60 次的限额。
-    let (code, landed) = locate(LATEST)?;
+    // 地址每次不同，避免系统一直返回程序启动时缓存的“最新版本”。
+    let (code, landed) = locate(&latest_url())?;
     if code == 403 || code == 429 {
         return Err("GitHub 暂时限制了查询，请过一会儿再试".into());
     }
@@ -103,15 +112,26 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
 }
 
 fn script_text(package: &Path, destination: &Path, pid: u32) -> String {
-    // 当前进程退出后直接覆盖原来的 exe，再把它打开。
+    // 进程刚退出时文件可能仍被占用，多试几次再打开新程序。
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          try {{\n\
            while (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 300 }}\n\
-           Copy-Item -LiteralPath {package} -Destination {destination} -Force\n\
+           $copied = $false\n\
+           for ($i = 0; $i -lt 40; $i++) {{\n\
+             try {{\n\
+               Copy-Item -LiteralPath {package} -Destination {destination} -Force\n\
+               $copied = $true\n\
+               break\n\
+             }} catch {{ Start-Sleep -Milliseconds 250 }}\n\
+           }}\n\
+           if (-not $copied) {{ throw '无法替换正在使用的程序' }}\n\
            Start-Process -FilePath {destination}\n\
          }} catch {{\n\
            $_ | Out-File -FilePath (Join-Path $env:TEMP 'opaste-update.log')\n\
+           Add-Type -AssemblyName System.Windows.Forms\n\
+           [System.Windows.Forms.MessageBox]::Show([string]$_.Exception.Message, 'OPaste')\n\
+           if (Test-Path -LiteralPath {destination}) {{ Start-Process -FilePath {destination} }}\n\
          }}\n",
         pid = pid,
         package = ps_literal(package),
@@ -178,12 +198,12 @@ fn exchange(url: &str, read_body: bool, limit: usize) -> Result<(u32, String, Ve
             null(),
             null(),
             null(),
-            WINHTTP_FLAG_SECURE,
+            WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH,
         ));
         if request.0.is_null() {
             return Err(http_error("无法发起更新请求"));
         }
-        let headers = wide("User-Agent: OPaste\r\n");
+        let headers = wide("User-Agent: OPaste\r\nCache-Control: no-cache\r\nPragma: no-cache\r\n");
         if WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
