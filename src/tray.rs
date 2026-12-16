@@ -216,12 +216,8 @@ impl Tray {
     }
 
     pub fn display(&mut self, add: bool) -> Result<(), String> {
-        let text = if self.listening {
-            "OPaste · 正在记录"
-        } else {
-            "OPaste · 已暂停"
-        };
-        let tip = wide(text);
+        let text = format!("OPaste {}", env!("CARGO_PKG_VERSION"));
+        let tip = wide(&text);
         self.data.szTip[..tip.len()].copy_from_slice(&tip);
         let icon = AppIcon::tray(self.listening)?;
         self.data.hIcon = icon.handle();
