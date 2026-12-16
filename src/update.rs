@@ -13,8 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const FOUND: u32 = WM_APP + 5;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
-const API: &str = "https://api.github.com/repos/helloAristole/OPaste/releases/latest";
-const MAX_CATALOG: usize = 1024 * 1024;
+const LATEST: &str = "https://github.com/helloAristole/OPaste/releases/latest";
 const MAX_PACKAGE: usize = 32 * 1024 * 1024;
 
 static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
@@ -47,9 +46,18 @@ pub fn take() -> Option<Offer> {
 }
 
 pub fn available() -> Result<Option<Offer>, String> {
-    let body = fetch(API, MAX_CATALOG)?;
-    let text = String::from_utf8(body).map_err(|_| "无法读取版本信息".to_string())?;
-    Ok(release_from_body(&text, CURRENT))
+    // 发布页的跳转地址里就有版本号。不走 GitHub API，避免和同一网络里的其他请求共用每小时 60 次的限额。
+    let (code, landed) = locate(LATEST)?;
+    if code == 403 || code == 429 {
+        return Err("GitHub 暂时限制了查询，请过一会儿再试".into());
+    }
+    if code != 200 {
+        return Err(format!("更新服务器返回 {code}"));
+    }
+    let Some(tag) = tag_from_url(&landed) else {
+        return Err("无法识别发布版本".into());
+    };
+    Ok(offer_from_tag(tag, CURRENT))
 }
 
 /// 下载完成后启动替换脚本，调用方再正常退出，避免覆盖正在运行的程序。
@@ -129,7 +137,23 @@ fn ps_literal(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "''"))
 }
 
+fn locate(url: &str) -> Result<(u32, String), String> {
+    let (code, landed, _) = exchange(url, false, 0)?;
+    Ok((code, landed))
+}
+
 fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let (code, _, body) = exchange(url, true, limit)?;
+    if code == 403 || code == 429 {
+        return Err("GitHub 暂时限制了下载，请过一会儿再试".into());
+    }
+    if code != 200 {
+        return Err(format!("更新服务器返回 {code}"));
+    }
+    Ok(body)
+}
+
+fn exchange(url: &str, read_body: bool, limit: usize) -> Result<(u32, String, Vec<u8>), String> {
     let target = https_target(url)?;
     unsafe {
         let session = Handle(WinHttpOpen(
@@ -173,7 +197,7 @@ fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
         if request.0.is_null() {
             return Err(http_error("无法发起更新请求"));
         }
-        let headers = wide("User-Agent: OPaste\r\nAccept: application/vnd.github+json\r\n");
+        let headers = wide("User-Agent: OPaste\r\n");
         if WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
@@ -202,11 +226,13 @@ fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
             &mut len,
             &mut index,
         ) == 0
-            || code != 200
         {
-            return Err(format!("更新服务器返回 {code}"));
+            return Err(http_error("无法读取更新服务器状态"));
         }
         let mut body = Vec::new();
+        if !read_body {
+            return Ok((code, landed, body));
+        }
         loop {
             let mut chunk = [0u8; 8192];
             let mut read = 0u32;
@@ -227,7 +253,7 @@ fn fetch(url: &str, limit: usize) -> Result<Vec<u8>, String> {
                 return Err("更新内容超出预期大小".into());
             }
         }
-        Ok(body)
+        Ok((code, landed, body))
     }
 }
 
@@ -297,16 +323,23 @@ fn allowed_host(url: &str) -> bool {
     )
 }
 
-fn release_from_body(body: &str, current: &str) -> Option<Offer> {
-    let tag = json_values(body, "tag_name").into_iter().next()?;
-    if !newer(&tag, current) {
+fn tag_from_url(url: &str) -> Option<&str> {
+    let rest = url.split_once("https://github.com/helloAristole/OPaste/releases/tag/")?.1;
+    let tag = rest.split(['?', '#', '/']).next()?;
+    version_parts(tag)?;
+    Some(tag)
+}
+
+fn offer_from_tag(tag: &str, current: &str) -> Option<Offer> {
+    if !newer(tag, current) {
         return None;
     }
-    let url = json_values(body, "browser_download_url")
-        .into_iter()
-        .find(|url| allowed_download(url, &tag))?;
-    Some(Offer {
-        version: tag.trim_start_matches('v').to_string(),
+    let version = tag.trim_start_matches('v');
+    let url = format!(
+        "https://github.com/helloAristole/OPaste/releases/download/{tag}/OPaste-{version}-win-x64.zip"
+    );
+    allowed_download(&url, tag).then_some(Offer {
+        version: version.to_string(),
         url,
     })
 }
@@ -346,48 +379,22 @@ fn version_parts(text: &str) -> Option<[u32; 3]> {
     Some([major, minor, patch])
 }
 
-fn json_values(body: &str, key: &str) -> Vec<String> {
-    let marker = format!("\"{key}\":\"");
-    let mut values = Vec::new();
-    let mut rest = body;
-    while let Some(found) = rest.find(&marker) {
-        let value = &rest[found + marker.len()..];
-        let mut index = 0;
-        let bytes = value.as_bytes();
-        while index < bytes.len() {
-            if bytes[index] == b'\\' {
-                index += 2;
-                continue;
-            }
-            if bytes[index] == b'"' {
-                values.push(value[..index].replace("\\/", "/"));
-                rest = &value[index + 1..];
-                break;
-            }
-            index += 1;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-    }
-    values
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_a_newer_official_package_is_offered() {
-        let body = r#"{"tag_name":"v0.5.2","assets":[
-            {"name":"notes.txt","browser_download_url":"https://example.com/OPaste-0.5.2-win-x64.zip"},
-            {"name":"OPaste-0.5.2-win-x64.zip","browser_download_url":"https://github.com/helloAristole/OPaste/releases/download/v0.5.2/OPaste-0.5.2-win-x64.zip"}
-        ]}"#;
-        let offer = release_from_body(body, "0.5.1").unwrap();
+        let offer = offer_from_tag("v0.5.2", "0.5.1").unwrap();
         assert_eq!(offer.version, "0.5.2");
-        assert!(offer.url.contains("/v0.5.2/OPaste-0.5.2-win-x64.zip"));
-        assert!(release_from_body(body, "0.5.2").is_none());
-        assert!(release_from_body(body, "0.6.0").is_none());
+        assert!(offer.url.ends_with("/v0.5.2/OPaste-0.5.2-win-x64.zip"));
+        assert!(offer_from_tag("v0.5.2", "0.5.2").is_none());
+        assert!(offer_from_tag("v0.5.2", "0.6.0").is_none());
+        assert_eq!(
+            tag_from_url("https://github.com/helloAristole/OPaste/releases/tag/v0.5.2"),
+            Some("v0.5.2")
+        );
+        assert!(tag_from_url("https://github.com/helloAristole/OPaste/releases/latest").is_none());
         assert!(!allowed_download(
             "https://github.com/helloAristole/OPaste/releases/download/v0.5.2/../secret.zip",
             "v0.5.2"
