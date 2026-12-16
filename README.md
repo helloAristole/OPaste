@@ -2,7 +2,7 @@
 
 Windows 上的剪贴板历史、截图和桌面贴图工具。
 
-下载：[OPaste 0.5.0](https://github.com/helloAristole/OPaste/releases/download/v0.5.0/OPaste-0.5.0-win-x64.zip)。解压后双击 `opaste.exe`，`opaste-ocr.exe` 留在同一目录。
+下载：[OPaste 0.5.1](https://github.com/helloAristole/OPaste/releases/download/v0.5.1/OPaste-0.5.1-win-x64.zip)。解压后双击 `opaste.exe`，`opaste-ocr.exe` 留在同一目录。之后可在托盘菜单中检查更新。
 
 ## 功能
 

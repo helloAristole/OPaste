@@ -12,6 +12,7 @@ mod settings;
 mod source;
 mod startup;
 mod tray;
+mod update;
 
 use history::History;
 use opaste::{Bitmap, Clip, Filter};
@@ -96,6 +97,7 @@ fn run() -> Result<(), String> {
     app.watch = Watch::new(enabled, sequence());
     app.tray.display(true)?;
     app.tray.register_keys();
+    update::check_later(app.tray.hwnd);
     let result = app.pump(false);
     app.writer.finish()?;
     result
@@ -180,6 +182,7 @@ struct App {
     dir: PathBuf,
     recognition: Option<PendingOcr>,
     thumbnails: Option<Receiver<(i64, Bitmap)>>,
+    update_offer: Option<update::Offer>,
 }
 
 impl App {
@@ -204,6 +207,7 @@ impl App {
             watch: Watch::new(false, 0),
             recognition: None,
             thumbnails: None,
+            update_offer: None,
         })
     }
 
@@ -323,6 +327,15 @@ impl App {
                 Ok(())
             }
             WM_TIMER if msg.wParam == OCR => self.poll_ocr(),
+            msg if msg == update::FOUND => {
+                if let Some(offer) = update::take() {
+                    let version = offer.version.clone();
+                    self.update_offer = Some(offer);
+                    self.tray
+                        .notify(&format!("发现新版本 {version}，可在托盘菜单中更新"));
+                }
+                Ok(())
+            }
             WM_TIMER if msg.wParam == THUMBNAILS => {
                 if let (Some(panel), Some(results)) = (&mut self.panel, &self.thumbnails) {
                     match results.try_recv() {
@@ -347,7 +360,10 @@ impl App {
                     };
                     command = mapped;
                 } else if command == tray::MENU {
-                    command = self.tray.menu(self.recognition.is_some());
+                    command = self.tray.menu(
+                        self.recognition.is_some(),
+                        self.update_offer.as_ref().map(|offer| offer.version.as_str()),
+                    );
                 }
                 let result = self.command(command, target);
                 // 截图和系统菜单会临时接管消息循环，返回时核对最后一次复制。
@@ -388,6 +404,35 @@ impl App {
             }
         }
         result
+    }
+
+    fn install_update(&mut self) -> Result<(), String> {
+        if self.update_offer.is_none() {
+            match update::available() {
+                Ok(offer) => self.update_offer = offer,
+                Err(error) => {
+                    tray::message(
+                        &format!("暂时无法检查更新：{error}"),
+                        MB_ICONWARNING,
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        let Some(offer) = self.update_offer.clone() else {
+            tray::message("当前已是最新版本。", MB_ICONINFORMATION);
+            return Ok(());
+        };
+        let question = format!(
+            "发现新版本 {}。更新会关闭 OPaste，完成后自动重新打开，本机历史会保留。是否现在更新？",
+            offer.version
+        );
+        if !tray::confirm(&question) {
+            return Ok(());
+        }
+        update::stage(&offer)?;
+        unsafe { PostQuitMessage(0) };
+        Ok(())
     }
 
     fn command(&mut self, command: usize, target: HWND) -> Result<(), String> {
@@ -447,6 +492,7 @@ impl App {
                     self.preferences = Some(window);
                 }
             }
+            tray::UPDATE => self.install_update()?,
             tray::EXIT => unsafe { PostQuitMessage(0) },
             _ => {}
         }

@@ -20,6 +20,7 @@ pub const SETTINGS: usize = 6;
 pub const EXIT: usize = 7;
 pub const CANCEL_OCR: usize = 8;
 pub const MENU: usize = 9;
+pub const UPDATE: usize = 10;
 pub const EVENT: u32 = WM_APP + 1;
 pub const WRITE_FAILED: u32 = WM_APP + 2;
 const TRAY: u32 = WM_APP + 3;
@@ -244,7 +245,7 @@ impl Tray {
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
-    pub fn menu(&self, recognizing: bool) -> usize {
+    pub fn menu(&self, recognizing: bool, update: Option<&str>) -> usize {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
@@ -273,6 +274,14 @@ impl Tray {
             );
             item(CLEAR, "清空未收藏、未置顶的历史…");
             item(SETTINGS, "设置…");
+            item(
+                UPDATE,
+                match update {
+                    Some(version) => format!("更新到 {version}"),
+                    None => "检查更新".to_string(),
+                }
+                .as_str(),
+            );
             item(EXIT, "退出 OPaste");
             let mut p = POINT::default();
             GetCursorPos(&mut p);
