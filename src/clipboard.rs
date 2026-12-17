@@ -2,7 +2,7 @@
 #[path = "clipboard/formats.rs"]
 pub(crate) mod formats;
 
-use opaste::{wide, Clip};
+use opaste::{wide, Bitmap, Clip};
 use std::mem::size_of;
 use std::ptr;
 use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HGLOBAL, HWND};
@@ -185,24 +185,47 @@ fn read_content(clipboard: &Clipboard) -> Result<Option<Clip>, String> {
         let paths = clipboard.decode(CF_HDROP.into(), formats::decode_files)?;
         return Ok(Some(Clip::Files(paths)));
     }
-    if available(CF_UNICODETEXT.into()) {
-        let text = clipboard.decode(CF_UNICODETEXT.into(), formats::decode_text)?;
-        if !text.is_empty() {
-            let format = register("HTML Format")?;
-            if available(format) {
-                // HTML 是可选附加格式。损坏、超限或只是纯文本外壳时，保留纯文本。
-                if let Ok(Some(html)) =
-                    clipboard.decode(format, |data| formats::formatted_html(data, &text))
-                {
-                    return Ok(Some(Clip::Rich { text, html }));
-                }
-            }
-            return Ok(Some(Clip::Text(text)));
+    let text = if available(CF_UNICODETEXT.into()) {
+        clipboard.decode(CF_UNICODETEXT.into(), formats::decode_text)?
+    } else {
+        String::new()
+    };
+    // 企微截图带系统位图。别的工具常常只放 PNG，或再附一个文件名、HTML 外壳。
+    if formats::text_is_image_label(&text) {
+        if let Some(bitmap) = read_bitmap(clipboard)? {
+            return Ok(Some(Clip::Image(bitmap)));
         }
     }
-    if available(CF_DIB.into()) {
-        let bitmap = clipboard.decode(CF_DIB.into(), formats::decode_dib)?;
+    if !text.is_empty() {
+        let format = register("HTML Format")?;
+        if available(format) {
+            // HTML 是可选附加格式。损坏、超限或只是纯文本外壳时，保留纯文本。
+            if let Ok(Some(html)) =
+                clipboard.decode(format, |data| formats::formatted_html(data, &text))
+            {
+                return Ok(Some(Clip::Rich { text, html }));
+            }
+        }
+        return Ok(Some(Clip::Text(text)));
+    }
+    if let Some(bitmap) = read_bitmap(clipboard)? {
         return Ok(Some(Clip::Image(bitmap)));
+    }
+    Ok(None)
+}
+
+fn read_bitmap(clipboard: &Clipboard) -> Result<Option<Bitmap>, String> {
+    const DIB_V5: u32 = 17;
+    for format in [CF_DIB as u32, DIB_V5] {
+        if available(format) {
+            return Ok(Some(clipboard.decode(format, formats::decode_dib)?));
+        }
+    }
+    for name in ["PNG", "image/png"] {
+        let format = register(name)?;
+        if available(format) {
+            return Ok(Some(clipboard.decode(format, formats::decode_png)?));
+        }
     }
     Ok(None)
 }

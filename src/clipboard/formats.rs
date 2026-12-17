@@ -252,3 +252,102 @@ pub(crate) fn decode_dib(data: &[u8]) -> Result<Bitmap, String> {
         pixels,
     })
 }
+
+pub(crate) fn decode_png(data: &[u8]) -> Result<Bitmap, String> {
+    if data.len() < 8 || !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.len() > MAX_IMAGE {
+        return Err("不是可用的 PNG".into());
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().map_err(|_| "无法读取 PNG".to_string())?;
+    let (color, bit_depth) = reader.output_color_type();
+    if bit_depth != png::BitDepth::Eight {
+        return Err("不支持的 PNG 位深".into());
+    }
+    let (width, height) = {
+        let info = reader.info();
+        (info.width, info.height)
+    };
+    let size = pixel_bytes(width, height)?;
+    let buffer = reader
+        .output_buffer_size()
+        .ok_or("PNG 尺寸无效")?;
+    let mut raw = vec![0; buffer];
+    let frame = reader
+        .next_frame(&mut raw)
+        .map_err(|_| "PNG 数据不完整".to_string())?;
+    let bytes = &raw[..frame.buffer_size()];
+    let mut pixels = Vec::with_capacity(size);
+    match color {
+        png::ColorType::Rgb => {
+            for rgb in bytes.chunks_exact(3) {
+                pixels.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+            }
+        }
+        png::ColorType::Rgba => {
+            for pixel in bytes.chunks_exact(4) {
+                pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for gray in bytes {
+                pixels.extend_from_slice(&[*gray, *gray, *gray, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in bytes.chunks_exact(2) {
+                pixels.extend_from_slice(&[pixel[0], pixel[0], pixel[0], 255]);
+            }
+        }
+        _ => return Err("不支持的 PNG 颜色".into()),
+    }
+    if pixels.len() != size {
+        return Err("PNG 数据不完整".into());
+    }
+    Ok(Bitmap {
+        width,
+        height,
+        pixels,
+    })
+}
+
+/// 截图工具经常同时放一张图和一个文件名。这种文字不是正文。
+pub(crate) fn text_is_image_label(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    if text.contains(['\n', '\r']) || text.chars().count() > 180 {
+        return false;
+    }
+    let name = text.rsplit(['\\', '/']).next().unwrap_or(text);
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_round_trip_keeps_the_pixel_and_a_filename_is_not_prose() {
+        let bitmap = Bitmap {
+            width: 1,
+            height: 1,
+            pixels: vec![10, 20, 30, 255],
+        };
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[30, 20, 10]).unwrap();
+        writer.finish().unwrap();
+        let decoded = decode_png(&bytes).unwrap();
+        assert_eq!(decoded, bitmap);
+        assert!(text_is_image_label("截图.png"));
+        assert!(text_is_image_label(""));
+        assert!(!text_is_image_label("这是一段要保留的文字"));
+    }
+}
