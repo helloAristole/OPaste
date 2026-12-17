@@ -12,6 +12,7 @@ pub(super) enum Hit {
     PinWindow,
     More,
     Filter(Filter),
+    Restore(Filter),
     AddGroup,
     Row(usize),
     Copy(usize),
@@ -55,6 +56,9 @@ pub(crate) struct View {
     pub(super) more_confirm: bool,
     pub filter: Filter,
     pub groups: Vec<Group>,
+    /// 顶部分类的显示顺序。空表示还没读过保存的顺序，绘制时用原来的默认排列。
+    pub bar: Vec<Filter>,
+    pub hidden_filters: Vec<Filter>,
     pub collecting: Option<String>,
     pub recording: bool,
     pub pinned: bool,
@@ -91,6 +95,7 @@ impl View {
         })?;
         self.collecting = collecting;
         self.groups = groups;
+        super::arrange_toolbar(self);
         self.rows = rows;
         self.outdated = outdated;
         self.total = total;
@@ -179,6 +184,8 @@ impl Default for View {
             more_confirm: false,
             filter: Filter::All,
             groups: Vec::new(),
+            bar: Vec::new(),
+            hidden_filters: Vec::new(),
             collecting: None,
             recording: true,
             pinned: false,

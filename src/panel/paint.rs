@@ -383,31 +383,67 @@ impl Paint {
         view.groups.len().min(slots.clamp(1, 8) as usize)
     }
 
-    fn toolbar<'a>(&'a self, view: &'a View) -> impl Iterator<Item = (Hit, RECT)> + 'a {
-        let count = self.group_count(view);
-        let tab = move |x| rect(self.px(x), self.px(57), self.px(32), self.px(32));
-        // 从“更多”选择未展示的分组时，只替换末位，保留常用入口的位置。
-        let groups = view.groups[..count]
+    fn toolbar(&self, view: &View) -> Vec<(Hit, RECT)> {
+        let mut items: Vec<_> = self
+            .buttons
             .iter()
-            .enumerate()
-            .map(move |(i, group)| {
-                let mut id = group.id;
-                if i + 1 == count {
-                    if let Filter::Group(selected) = view.filter {
-                        if selected > id {
-                            id = selected;
-                        }
+            .copied()
+            .filter(|(hit, _)| !matches!(hit, Hit::Filter(_)))
+            .collect();
+        items.extend(if view.bar.is_empty() {
+            self.legacy_filters(view)
+        } else {
+            self.ordered_filters(view)
+        });
+        items
+    }
+
+    fn legacy_filters(&self, view: &View) -> Vec<(Hit, RECT)> {
+        let count = self.group_count(view);
+        let tab = |x| rect(self.px(x), self.px(57), self.px(32), self.px(32));
+        let mut items = vec![
+            (Hit::Filter(Filter::All), tab(16)),
+            (Hit::Filter(Filter::Favorites), tab(51)),
+        ];
+        for (i, group) in view.groups[..count].iter().enumerate() {
+            let mut id = group.id;
+            if i + 1 == count {
+                if let Filter::Group(selected) = view.filter {
+                    if selected > id {
+                        id = selected;
                     }
                 }
-                (Hit::Filter(Filter::Group(id)), tab(86 + 35 * i as i32))
-            });
+            }
+            items.push((Hit::Filter(Filter::Group(id)), tab(86 + 35 * i as i32)));
+        }
         let x = 86 + 35 * count as i32;
-        self.buttons.iter().copied().chain(groups).chain([
+        items.extend([
             (Hit::AddGroup, tab(x)),
             (Hit::Filter(Filter::Text), tab(x + 51)),
             (Hit::Filter(Filter::Images), tab(x + 86)),
             (Hit::Filter(Filter::Files), tab(x + 121)),
-        ])
+        ]);
+        items
+    }
+
+    fn ordered_filters(&self, view: &View) -> Vec<(Hit, RECT)> {
+        let tab = |x| rect(self.px(x), self.px(57), self.px(32), self.px(32));
+        let mut items = Vec::new();
+        let mut x = 16;
+        let limit = self.surface.width - self.px(16);
+        for filter in &view.bar {
+            let area = tab(x);
+            if area.right > limit {
+                break;
+            }
+            items.push((Hit::Filter(*filter), area));
+            x += 35;
+        }
+        let add = tab(x);
+        if add.right <= limit {
+            items.push((Hit::AddGroup, add));
+        }
+        items
     }
 
     pub(super) fn restore_hover(&self, view: &mut View, x: i32, y: i32) {
@@ -449,7 +485,16 @@ impl Paint {
         let p = |n| self.px(n);
         let button = self.more_button();
         let width = p(196);
-        let height = if view.more_confirm { p(118) } else { p(84) };
+        let extra = if view.more_confirm {
+            0
+        } else {
+            view.hidden_filters.len() as i32
+        };
+        let height = if view.more_confirm {
+            p(118)
+        } else {
+            p(84) + extra * p(36)
+        };
         let right = button.right.min(self.surface.width - p(8));
         let left = (right - width).max(p(8));
         let top = button.bottom + p(6);
@@ -477,6 +522,28 @@ impl Paint {
         }
     }
 
+    fn restore_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
+        if view.more_confirm {
+            return Vec::new();
+        }
+        let p = |n| self.px(n);
+        view.hidden_filters
+            .iter()
+            .enumerate()
+            .map(|(i, filter)| {
+                (
+                    Hit::Restore(*filter),
+                    rect(
+                        menu.left + p(6),
+                        menu.top + p(6) + (i as i32 + 2) * p(36),
+                        menu.right - menu.left - p(12),
+                        p(36),
+                    ),
+                )
+            })
+            .collect()
+    }
+
     pub fn hit(&self, view: &View, x: i32, y: i32) -> Hit {
         let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
         if !inside(rect(0, 0, self.surface.width, self.surface.height)) {
@@ -484,7 +551,11 @@ impl Paint {
         }
         if let Some(menu) = self.more_menu(view) {
             if inside(menu) {
-                for (hit, row) in self.more_rows(menu, view.more_confirm) {
+                for (hit, row) in self
+                    .more_rows(menu, view.more_confirm)
+                    .into_iter()
+                    .chain(self.restore_rows(menu, view))
+                {
                     if inside(row) {
                         return hit;
                     }
@@ -707,6 +778,7 @@ impl Paint {
             Hit::Filter(Filter::Files) => "文件",
             Hit::Filter(Filter::Favorites) => "收藏",
             Hit::AddGroup => "新建分组",
+            Hit::Restore(_) => "重新显示这个入口",
             Hit::PinWindow if view.pinned => "取消固定面板",
             Hit::PinWindow => "固定面板",
             Hit::More => "更多",
@@ -729,7 +801,7 @@ impl Paint {
                 .into_iter()
                 .find(|item| item.0 == view.hover)
         } else {
-            self.toolbar(view).find(|item| item.0 == view.hover)
+            self.toolbar(view).into_iter().find(|item| item.0 == view.hover)
         };
         let Some((_, area)) = button else { return };
         let p = |n| self.px(n);
@@ -988,6 +1060,20 @@ impl Paint {
         self.paint_more_text(dc, view);
     }
 
+fn filter_name(view: &View, filter: Filter) -> String {
+        match filter {
+            Filter::All => "全部".into(),
+            Filter::Favorites => "收藏".into(),
+            Filter::Text => "文本".into(),
+            Filter::Images => "图片".into(),
+            Filter::Files => "文件".into(),
+            Filter::Group(id) => view
+                .group(id)
+                .map(|group| group.name.clone())
+                .unwrap_or_else(|| "分组".into()),
+        }
+    }
+
     unsafe fn paint_more_text(&self, dc: HDC, view: &View) {
         let Some(menu) = self.more_menu(view) else {
             return;
@@ -1028,6 +1114,16 @@ impl Paint {
             let [(_, clear), (_, settings)] = self.more_rows(menu, false);
             text(dc, clear, "清空当前所有记录", 0xc53943, DT_LEFT);
             text(dc, settings, "设置", t.ink, DT_LEFT);
+            for (hit, row) in self.restore_rows(menu, view) {
+                let Hit::Restore(filter) = hit else { continue };
+                text(
+                    dc,
+                    row,
+                    &format!("显示 {}", Self::filter_name(view, filter)),
+                    t.ink,
+                    DT_LEFT,
+                );
+            }
         }
     }
 
@@ -1052,7 +1148,11 @@ impl Paint {
                 let t = tone();
                 canvas.round(menu, p(14), t.line);
                 canvas.round(inset(menu, p(1)), p(13), t.card);
-                for (hit, row) in self.more_rows(menu, view.more_confirm) {
+                for (hit, row) in self
+                    .more_rows(menu, view.more_confirm)
+                    .into_iter()
+                    .chain(self.restore_rows(menu, view))
+                {
                     let hovered = view.hover == hit;
                     let color = match (hit, hovered) {
                         (Hit::ConfirmClear, true) => 0xb42b39,

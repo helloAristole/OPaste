@@ -94,6 +94,8 @@ pub struct Window {
     preview_id: Option<i64>,
     preview: Option<preview::Preview>,
     prompt: Option<prompt::Dialog>,
+    bar_press: Option<(Filter, i32, i32)>,
+    bar_drag: bool,
 }
 
 impl Drop for Window {
@@ -152,9 +154,11 @@ impl Window {
                 wheel: 0,
                 last_click: None,
                 preview_id: None,
-                preview: None,
-                prompt: None,
-            };
+            preview: None,
+            prompt: None,
+            bar_press: None,
+            bar_drag: false,
+        };
             let mut cursor = POINT::default();
             // 自检使用固定坐标，不依赖当前鼠标位置。
             if !target.is_null() {
@@ -712,8 +716,47 @@ impl Window {
             WM_TIMER if msg.wParam == HIDE_PREVIEW => {
                 unsafe { KillTimer(self.hwnd, HIDE_PREVIEW) };
             }
-            WM_MOUSEMOVE if msg.hwnd == self.hwnd => {
+            WM_MOUSEMOVE if msg.hwnd == self.hwnd || self.bar_press.is_some() => {
+                if let Some((filter, x, y)) = self.bar_press {
+                    let point = point_of(msg.lParam);
+                    let moved = (point.0 - x).abs() > 6 || (point.1 - y).abs() > 6;
+                    if moved {
+                        self.bar_drag = true;
+                    }
+                    if self.bar_drag {
+                        let _ = filter;
+                        self.hover(self.hit(msg.lParam));
+                        self.redraw();
+                        return Ok(Action::Handled);
+                    }
+                }
                 self.hover(self.hit(msg.lParam));
+            }
+            WM_LBUTTONUP if self.bar_press.is_some() => {
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        ReleaseCapture();
+                    }
+                }
+                let Some((filter, _, _)) = self.bar_press.take() else {
+                    return Ok(Action::Handled);
+                };
+                if self.bar_drag {
+                    let hit = self.hit(msg.lParam);
+                    let reload = self.view.filter == filter
+                        && !matches!(hit, Hit::Filter(_))
+                        && self.view.bar.len() > 1;
+                    finish_drag(&mut self.view, filter, hit);
+                    if reload {
+                        let filter = self.view.filter;
+                        self.view
+                            .load(db, &self.view.query.clone(), filter, 0)?;
+                    }
+                } else {
+                    self.click(Hit::Filter(filter), db)?;
+                }
+                self.bar_drag = false;
+                return Ok(Action::Handled);
             }
             MOUSE_LEAVE => self.hover(Hit::Nothing),
             WM_MOUSEWHEEL => {
@@ -767,6 +810,13 @@ impl Window {
                     self.last_click = (hit == Hit::Row(i)).then_some(id);
                 }
                 if msg.message == WM_LBUTTONDOWN {
+                    if let Hit::Filter(filter) = hit {
+                        let (x, y) = point_of(msg.lParam);
+                        self.bar_press = Some((filter, x, y));
+                        self.bar_drag = false;
+                        unsafe { SetCapture(self.hwnd) };
+                        return Ok(Action::Handled);
+                    }
                     if self.view.more_open
                         && !matches!(
                             hit,
@@ -935,6 +985,11 @@ impl Window {
             Hit::Delete(_) => return Ok(self.action(DELETE)),
             Hit::CancelDelete | Hit::ConfirmDelete => return Ok(Action::Handled),
             Hit::AddGroup => self.new_group(false)?,
+            Hit::Restore(filter) => {
+                restore_filter(&mut self.view, filter);
+                self.view.more_open = false;
+                save_toolbar();
+            }
             Hit::More => {
                 self.view.more_open = !self.view.more_open;
                 self.view.more_confirm = false;
@@ -966,6 +1021,153 @@ pub(super) fn minimum_size(dpi: i32) -> (i32, i32) {
     let dpi = dpi.max(1);
     // 与绘制时的下限一致：放得下搜索、分类、一行记录和底栏。
     (MIN_WIDTH * dpi / 96, 360 * dpi / 96)
+}
+
+fn point_of(lp: isize) -> (i32, i32) {
+    (lp as i16 as i32, (lp >> 16) as i16 as i32)
+}
+
+struct ToolbarState {
+    order: Vec<Filter>,
+    hidden: Vec<Filter>,
+}
+
+thread_local! {
+    static TOOLBAR: RefCell<ToolbarState> = RefCell::new(ToolbarState {
+        order: Vec::new(),
+        hidden: Vec::new(),
+    });
+}
+
+fn default_filters(groups: &[crate::history::Group]) -> Vec<Filter> {
+    let mut items = vec![Filter::All, Filter::Favorites];
+    items.extend(groups.iter().map(|group| Filter::Group(group.id)));
+    items.extend([Filter::Text, Filter::Images, Filter::Files]);
+    items
+}
+
+fn place_new_filter(order: &mut Vec<Filter>, item: Filter) {
+    if matches!(item, Filter::Group(_)) {
+        let at = order
+            .iter()
+            .position(|filter| matches!(filter, Filter::Text | Filter::Images | Filter::Files))
+            .unwrap_or(order.len());
+        order.insert(at, item);
+    } else {
+        order.push(item);
+    }
+}
+
+pub(super) fn arrange_toolbar(view: &mut View) {
+    let defaults = default_filters(&view.groups);
+    TOOLBAR.with(|toolbar| {
+        let mut toolbar = toolbar.borrow_mut();
+        toolbar.order.retain(|item| defaults.contains(item));
+        toolbar.hidden.retain(|item| defaults.contains(item));
+        for item in defaults {
+            if !toolbar.order.contains(&item) && !toolbar.hidden.contains(&item) {
+                place_new_filter(&mut toolbar.order, item);
+            }
+        }
+        if toolbar.order.is_empty() {
+            toolbar.order.push(Filter::All);
+            toolbar.hidden.retain(|item| *item != Filter::All);
+        }
+        view.bar = toolbar.order.clone();
+        view.hidden_filters = toolbar.hidden.clone();
+    });
+}
+
+fn save_toolbar() {
+    let Some(path) = filter_file().map(|path| path.with_file_name("toolbar.txt")) else {
+        return;
+    };
+    TOOLBAR.with(|toolbar| {
+        let toolbar = toolbar.borrow();
+        let mut text = String::from("order");
+        for filter in &toolbar.order {
+            text.push(' ');
+            text.push_str(&filter_token(*filter));
+        }
+        text.push_str("\nhidden");
+        for filter in &toolbar.hidden {
+            text.push(' ');
+            text.push_str(&filter_token(*filter));
+        }
+        text.push('\n');
+        if let Err(error) = std::fs::write(path, text) {
+            eprintln!("保存分类顺序失败：{error}");
+        }
+    });
+}
+
+fn load_toolbar_file(path: &Path) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut order = Vec::new();
+    let mut hidden = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(kind) = words.next() else { continue };
+        let target = if kind == "hidden" { &mut hidden } else { &mut order };
+        for word in words {
+            target.push(parse_filter(word));
+        }
+    }
+    TOOLBAR.with(|toolbar| {
+        *toolbar.borrow_mut() = ToolbarState { order, hidden };
+    });
+}
+
+fn filter_token(filter: Filter) -> String {
+    match filter {
+        Filter::All => "all".into(),
+        Filter::Text => "text".into(),
+        Filter::Images => "images".into(),
+        Filter::Files => "files".into(),
+        Filter::Favorites => "favorites".into(),
+        Filter::Group(id) => format!("g{id}"),
+    }
+}
+
+fn finish_drag(view: &mut View, dragged: Filter, hit: Hit) {
+    let hide = !matches!(hit, Hit::Filter(_));
+    TOOLBAR.with(|toolbar| {
+        let mut toolbar = toolbar.borrow_mut();
+        if let Hit::Filter(target) = hit {
+            if target != dragged {
+                let left = toolbar.order.iter().position(|item| *item == dragged);
+                let right = toolbar.order.iter().position(|item| *item == target);
+                if let (Some(left), Some(right)) = (left, right) {
+                    toolbar.order.swap(left, right);
+                }
+            }
+        } else if hide && toolbar.order.len() > 1 {
+            toolbar.order.retain(|item| *item != dragged);
+            if !toolbar.hidden.contains(&dragged) {
+                toolbar.hidden.push(dragged);
+            }
+            if view.filter == dragged {
+                view.filter = toolbar.order.first().copied().unwrap_or(Filter::All);
+            }
+        }
+        view.bar = toolbar.order.clone();
+        view.hidden_filters = toolbar.hidden.clone();
+    });
+    save_toolbar();
+}
+
+fn restore_filter(view: &mut View, filter: Filter) {
+    TOOLBAR.with(|toolbar| {
+        let mut toolbar = toolbar.borrow_mut();
+        toolbar.hidden.retain(|item| *item != filter);
+        if !toolbar.order.contains(&filter) {
+            place_new_filter(&mut toolbar.order, filter);
+        }
+        view.bar = toolbar.order.clone();
+        view.hidden_filters = toolbar.hidden.clone();
+    });
 }
 
 fn filter_file() -> Option<std::path::PathBuf> {
@@ -1008,10 +1210,16 @@ fn parse_filter(text: &str) -> Filter {
         "images" => Filter::Images,
         "files" => Filter::Files,
         "favorites" => Filter::Favorites,
+        "all" => Filter::All,
         _ => text
-            .strip_prefix("group ")
+            .strip_prefix('g')
             .and_then(|id| id.parse().ok())
             .map(Filter::Group)
+            .or_else(|| {
+                text.strip_prefix("group ")
+                    .and_then(|id| id.parse().ok())
+                    .map(Filter::Group)
+            })
             .unwrap_or(Filter::All),
     }
 }
@@ -1020,7 +1228,8 @@ pub(crate) fn load_panel_size(dir: &Path) {
     let path = dir.join("panel-size.txt");
     PANEL_SIZE.set(None);
     let saved = std::fs::read_to_string(&path);
-    SIZE_FILE.replace(Some(path));
+    SIZE_FILE.replace(Some(path.clone()));
+    load_toolbar_file(&path.with_file_name("toolbar.txt"));
     let Ok(saved) = saved else { return };
     let mut fields = saved.split_whitespace().map(str::parse::<i32>);
     if let (Some(Ok(width)), Some(Ok(height)), Some(Ok(dpi)), None) =
