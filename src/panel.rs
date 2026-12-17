@@ -260,6 +260,7 @@ impl Window {
     pub(crate) fn redraw(&self) {
         FRAME.with_borrow(|frame| {
             if let Some(frame) = frame {
+                SHOWN.set(frame.visible(&self.view));
                 frame.render(&self.view);
             }
         });
@@ -270,11 +271,22 @@ impl Window {
         self.dismiss_preview();
         let hovered = self.view.hover.row().is_some() || self.view.deleting.is_some();
         self.view.refresh(db, self.visible)?;
+        self.align_rows();
         if hovered {
             self.restore_hover();
         }
         self.redraw();
         Ok(())
+    }
+
+    fn align_rows(&mut self) {
+        FRAME.with_borrow(|frame| {
+            if let Some(frame) = frame {
+                frame.align_rows(&mut self.view);
+                self.visible = frame.visible(&self.view);
+                SHOWN.set(self.visible);
+            }
+        });
     }
 
     fn restore_hover(&mut self) {
@@ -852,6 +864,7 @@ impl Window {
                     };
                     self.view.selected = edge.min(self.view.rows.len().saturating_sub(1));
                     self.view.navigate(db, -steps as isize, self.visible)?;
+                    self.align_rows();
                     self.redraw();
                 }
             }
@@ -876,6 +889,7 @@ impl Window {
                 if let Some(i) = hit.row() {
                     if self.view.selected != i {
                         self.view.selected = i;
+                        self.align_rows();
                         self.redraw();
                     }
                     if msg.message == WM_RBUTTONDOWN {
@@ -1009,6 +1023,7 @@ impl Window {
                 self.search(db)?;
                 let step = if key == VK_UP { -1 } else { 1 };
                 self.view.navigate(db, step, self.visible)?;
+                self.align_rows();
                 self.redraw();
             }
             VK_PRIOR | VK_NEXT => {
@@ -1478,8 +1493,8 @@ fn relayout(hwnd: HWND, view: &mut View) -> Result<usize, String> {
         }
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let frame = Paint::new(client.right, client.bottom, dpi)?;
+        frame.align_rows(view);
         let visible = frame.visible(view);
-        view.reveal(visible);
         let edit = GetDlgItem(hwnd, SEARCH as i32);
         if !edit.is_null() {
             let bounds = frame.edit_rect_for(view);

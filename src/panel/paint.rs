@@ -382,11 +382,36 @@ impl Paint {
     }
 
     pub fn visible(&self, view: &View) -> usize {
-        let shown = self.fitted(view);
-        if view.rows.is_empty() {
-            self.count
-        } else {
-            shown.max(1)
+        self.fitted(view).max(1)
+    }
+
+    /// 行高随内容变化。确保选中项完整可见，到页尾再向前补足能放下的记录。
+    pub(super) fn align_rows(&self, view: &mut View) {
+        view.selected = view.selected.min(view.rows.len().saturating_sub(1));
+        view.first = view.first.min(view.selected);
+        let gap = self.px(CARD_GAP);
+        let capacity = self.list.bottom - self.list.top + gap;
+        let mut used = 0;
+        for index in (view.first..=view.selected).rev() {
+            let step = self.row_height(view, index) + gap;
+            if used + step > capacity && index < view.selected {
+                view.first = index + 1;
+                break;
+            }
+            used += step;
+        }
+        for index in view.selected + 1..view.rows.len() {
+            used += self.row_height(view, index) + gap;
+            if used > capacity {
+                return;
+            }
+        }
+        while view.first > 0 {
+            used += self.row_height(view, view.first - 1) + gap;
+            if used > capacity {
+                break;
+            }
+            view.first -= 1;
         }
     }
 
@@ -403,7 +428,12 @@ impl Paint {
             display_preview(row.kind, row.html, &row.note)
         };
         let width = (self.list.right - self.list.left - self.px(24)).max(self.px(40));
-        let per = (width / self.px(16).max(1)).max(4) as usize;
+        let char_width = if row.note.is_empty() && is_link(row.kind, &row.label) && text.is_ascii() {
+            self.px(10)
+        } else {
+            self.px(16)
+        };
+        let per = (width / char_width.max(1)).max(4) as usize;
         let mut lines = 0;
         for line in text.split('\n') {
             let count = line.chars().count().max(1);
@@ -436,12 +466,13 @@ impl Paint {
     }
 
     fn rows(&self, view: &View) -> std::ops::Range<usize> {
-        let count = if view.rows.is_empty() {
-            self.count
-        } else {
-            self.fitted(view)
-        };
-        view.first..view.first.saturating_add(count).min(view.rows.len())
+        let count = self.fitted(view);
+        let mut end = (view.first + count).min(view.rows.len());
+        // 底部还能露出下一条时允许绘制，但翻页和滚轮仅计算完整行。
+        if end < view.rows.len() && self.card(view, count).top < self.list.bottom {
+            end += 1;
+        }
+        view.first..end
     }
 
     #[cfg(test)]
@@ -835,6 +866,9 @@ impl Paint {
         if y < self.list.top {
             return Hit::Drag;
         }
+        if y >= self.list.bottom {
+            return Hit::Nothing;
+        }
         for i in self.rows(view) {
             let card = self.card(view, i - view.first);
             if !inside(card) {
@@ -947,15 +981,16 @@ impl Paint {
             } else {
                 canvas.icon(area, p(28), icon, t.blue);
             }
-        } else if view.total > self.count {
+        } else if view.total > self.visible(view) {
+            let visible = self.visible(view);
             let height = self.list.bottom - self.list.top;
-            let fraction = self.count as f64 / view.total as f64;
+            let fraction = visible as f64 / view.total as f64;
             let thumb = ((height as f64 * fraction).round() as i32).max(p(28));
             let first = view
                 .page
                 .saturating_mul(PAGE_SIZE)
                 .saturating_add(view.first);
-            let progress = (first as f64 / (view.total - self.count) as f64).min(1.0);
+            let progress = (first as f64 / (view.total - visible) as f64).min(1.0);
             let y = self.list.top + ((height - thumb) as f64 * progress).round() as i32;
             canvas.round(
                 rect(self.surface.width - p(6), y, p(3), thumb),
@@ -972,7 +1007,8 @@ impl Paint {
         let card = self.card(view, i - view.first);
         let hover = view.hover.row() == Some(i);
         let (border, background, radius) = if view.selected == i {
-            (t.blue, t.wash, p(10))
+            let fill = if t.card == WHITE { 0xdbeafe } else { 0x263e60 };
+            (t.blue, fill, p(10))
         } else if hover {
             (t.hover, t.hover, p(10))
         } else {
@@ -982,6 +1018,13 @@ impl Paint {
             canvas.round(card, radius, border);
             if background != border {
                 canvas.round(inset(card, p(1)), radius - 1, background);
+                let mark = rect(
+                    card.left + p(4),
+                    card.top + p(10),
+                    p(4),
+                    card.bottom - card.top - p(20),
+                );
+                canvas.round(mark, p(2), t.blue);
             }
         } else {
             canvas.round(
@@ -1252,6 +1295,8 @@ impl Paint {
                 DT_CENTER,
             );
         } else {
+            let clip = SaveDC(dc);
+            IntersectClipRect(dc, self.list.left, self.list.top, self.list.right, self.list.bottom);
             for i in self.rows(view) {
                 let row = &view.rows[i];
                 let card = self.card(view, i - view.first);
@@ -1399,6 +1444,7 @@ impl Paint {
                     } else {
                         &row.note
                     };
+                    let link = row.note.is_empty() && is_link(row.kind, title);
                     let title = display_preview(row.kind, row.html, title);
                     if looks_like_code(&title) {
                         SelectObject(dc, self.mono.0);
@@ -1407,10 +1453,18 @@ impl Paint {
                     }
                     let saved = SaveDC(dc);
                     IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
-                    text_wrap(dc, body, &title, t.ink);
+                    let color = if !link {
+                        t.ink
+                    } else if t.card == WHITE {
+                        t.blue_down
+                    } else {
+                        t.blue
+                    };
+                    text_wrap(dc, body, &title, color);
                     RestoreDC(dc, saved);
                 }
             }
+            RestoreDC(dc, clip);
         }
     }
 
@@ -1582,6 +1636,7 @@ impl Paint {
                 pixels,
             };
             self.chrome(&mut canvas, view);
+            canvas.pixels = &mut canvas.pixels[..(s.width * self.list.bottom) as usize];
             for i in self.rows(view) {
                 self.card_background(&mut canvas, view, i);
             }
@@ -1775,9 +1830,22 @@ fn looks_like_code(value: &str) -> bool {
         || value.contains("function ")
 }
 
+fn is_link(kind: Filter, value: &str) -> bool {
+    let value = value.trim();
+    if kind != Filter::Text || value.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+}
+
 fn url_preview(value: &str) -> Option<String> {
     let text = value.trim();
-    if text.contains('\n') || !(text.starts_with("http://") || text.starts_with("https://")) {
+    if !is_link(Filter::Text, text) {
         return None;
     }
     let rest = text.split_once("://")?.1;
@@ -2417,6 +2485,62 @@ mod tests {
     }
 
     #[test]
+    fn mixed_rows_fill_the_viewport_and_keep_selection_visible() {
+        let mut view = history();
+        for (i, row) in view.rows.iter_mut().enumerate() {
+            if i % 3 == 0 {
+                row.kind = Filter::Images;
+            } else {
+                row.label = "短文本".into();
+            }
+        }
+        for dpi in [96, 144, 192] {
+            let panel = Paint::new(400 * dpi / 96, 630 * dpi / 96, dpi).unwrap();
+            view.first = 0;
+            for i in (0..30).chain((0..30).rev()) {
+                view.selected = i;
+                panel.align_rows(&mut view);
+                let selected = panel.card(&view, i - view.first);
+                assert!(selected.bottom <= panel.list.bottom);
+                let end = panel.rows(&view).end;
+                if end < view.rows.len() {
+                    let last = panel.card(&view, end - 1 - view.first);
+                    assert!(last.bottom + panel.px(CARD_GAP) >= panel.list.bottom);
+                }
+                assert_eq!(panel.hit(&view, panel.list.left + 20, panel.list.bottom), Hit::Nothing);
+            }
+            view.first = 29;
+            view.selected = 29;
+            panel.align_rows(&mut view);
+            assert!(view.first < 29);
+            assert_eq!(view.first + panel.visible(&view), 30);
+            panel.sample(&view);
+        }
+    }
+
+    #[test]
+    fn link_and_selection_have_distinct_blue_pixels() {
+        let panel = Paint::new(440, 760, 96).unwrap();
+        let mut view = history();
+        view.selected = view.first;
+        view.rows[view.first].label = "https://example.com/design/review".into();
+        let card = panel.card(&view, 0);
+        let image = panel.sample(&view);
+        let blue = |x: i32, y: i32| {
+            let p = &image.pixels[((y * 440 + x) * 4) as usize..];
+            p[0].saturating_sub(p[2]) > 100
+        };
+        assert!(blue(card.left + 6, card.top + 20));
+        for range in [35..115, 165..235] {
+            assert!(range.clone().any(|x| {
+                (card.top + BODY_TOP..card.bottom - BODY_BOTTOM).any(|y| blue(x, y))
+            }));
+        }
+        assert!(!is_link(Filter::Text, "https://example.com 说明"));
+        assert!(!is_link(Filter::Files, "https://example.com"));
+    }
+
+    #[test]
     fn selected_favorite_and_pin_are_solid() {
         let panel = Paint::new(440, 760, 96).unwrap();
         let mut view = history();
@@ -2527,7 +2651,7 @@ mod tests {
         view.page = 0;
         view.first = 0;
         view.selected = 2;
-        view.hover = Hit::Favorite(2);
+        view.hover = Hit::Nothing;
         for (i, (label, time)) in [
             ("图片", "14:20"),
             ("周五下午三点讨论新版设计。请带上两张不同缩放比例的截图，重点看文字排版和图片预览。", "13:03"),

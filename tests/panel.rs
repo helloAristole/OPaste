@@ -1,4 +1,13 @@
 #![allow(dead_code)]
+// 面板集成测试不能覆盖用户的系统剪贴板。
+mod clipboard {
+    use windows_sys::Win32::Foundation::HWND;
+
+    pub fn write(_hwnd: HWND, _clip: &opaste::Clip) -> Result<(), String> {
+        panic!("面板测试未预期写入剪贴板")
+    }
+}
+
 #[path = "../src/history.rs"]
 mod history;
 #[path = "../src/panel.rs"]
