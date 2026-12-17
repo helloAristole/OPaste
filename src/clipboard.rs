@@ -274,7 +274,9 @@ pub fn write_image(hwnd: HWND, bitmap: &opaste::Bitmap) -> Result<(), String> {
         return Err("剪贴板所有者窗口无效".into());
     }
     let dib = PendingFormat::new(CF_DIB.into(), &formats::encode_dib(bitmap)?)?;
-    publish(hwnd, [dib])
+    // CodeBuddy 这类程序只认 PNG。只有系统位图时，它会存成打不开的 image.png。
+    let png = PendingFormat::new(register("PNG")?, &formats::encode_png(bitmap)?)?;
+    publish(hwnd, [dib, png])
 }
 
 pub fn write(hwnd: HWND, clip: &Clip) -> Result<(), String> {

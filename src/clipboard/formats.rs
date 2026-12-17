@@ -253,6 +253,29 @@ pub(crate) fn decode_dib(data: &[u8]) -> Result<Bitmap, String> {
     })
 }
 
+pub(crate) fn encode_png(bitmap: &Bitmap) -> Result<Vec<u8>, String> {
+    let size = pixel_bytes(bitmap.width, bitmap.height)?;
+    if size != bitmap.pixels.len() {
+        return Err("位图数据长度错误".into());
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, bitmap.width, bitmap.height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|_| "无法编码 PNG".to_string())?;
+    let mut rgb = Vec::with_capacity(bitmap.width as usize * bitmap.height as usize * 3);
+    for pixel in bitmap.pixels.chunks_exact(4) {
+        rgb.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+    }
+    writer
+        .write_image_data(&rgb)
+        .map_err(|_| "无法编码 PNG".to_string())?;
+    writer.finish().map_err(|_| "无法编码 PNG".to_string())?;
+    Ok(bytes)
+}
+
 pub(crate) fn decode_png(data: &[u8]) -> Result<Bitmap, String> {
     if data.len() < 8 || !data.starts_with(b"\x89PNG\r\n\x1a\n") || data.len() > MAX_IMAGE {
         return Err("不是可用的 PNG".into());
@@ -346,6 +369,7 @@ mod tests {
         writer.finish().unwrap();
         let decoded = decode_png(&bytes).unwrap();
         assert_eq!(decoded, bitmap);
+        assert_eq!(decode_png(&encode_png(&bitmap).unwrap()).unwrap(), bitmap);
         assert!(text_is_image_label("截图.png"));
         assert!(text_is_image_label(""));
         assert!(!text_is_image_label("这是一段要保留的文字"));
