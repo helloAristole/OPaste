@@ -2,8 +2,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::mem::size_of;
-use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -75,8 +74,8 @@ pub fn available() -> Result<Option<Offer>, String> {
     Ok(offer_from_tag(tag, CURRENT))
 }
 
-/// 下载完成后启动替换脚本，调用方再正常退出，避免覆盖正在运行的程序。
-pub fn stage(offer: &Offer) -> Result<(), String> {
+/// 下载新程序并换到原来的路径。返回这个路径，调用方放开单实例锁后再启动。
+pub fn stage(offer: &Offer) -> Result<PathBuf, String> {
     if !allowed_download(&offer.url, &format!("v{}", offer.version)) {
         return Err("更新地址不属于 OPaste 的发布页".into());
     }
@@ -91,70 +90,31 @@ pub fn stage(offer: &Offer) -> Result<(), String> {
     if bytes.len() < 2 || &bytes[..2] != b"MZ" {
         return Err("下载到的不是可执行程序".into());
     }
-    let root = std::env::temp_dir().join("opaste-update");
-    if root.exists() {
-        fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
-    }
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let package = root.join("opaste.exe");
-    fs::write(&package, &bytes).map_err(|e| e.to_string())?;
-    let destination = std::env::current_exe().map_err(|e| e.to_string())?;
-    let script = root.join("apply.ps1");
-    fs::write(
-        &script,
-        script_text(&package, &destination, std::process::id()),
-    )
-    .map_err(|e| e.to_string())?;
-    std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&script)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("无法启动更新：{e}"))?;
-    // 窗口留到进程退出，替换期间仍能看到“正在重新打开”。
+    let original = std::env::current_exe().map_err(|e| e.to_string())?;
+    swap_in(&bytes, &original)?;
+    // 窗口留到进程退出。新程序要等单实例锁放开后再启动。
     std::mem::forget(progress);
+    Ok(original)
+}
+
+/// Windows 允许改正在运行的程序的文件名。先挪开旧文件，再把新程序写回原路径。
+pub(super) fn swap_in(bytes: &[u8], original: &Path) -> Result<(), String> {
+    let retired = original.with_file_name("opaste.update-old.exe");
+    let _ = fs::remove_file(&retired);
+    if original.exists() {
+        if let Err(error) = fs::rename(original, &retired) {
+            return Err(format!("无法移开正在运行的程序：{error}"));
+        }
+    }
+    if let Err(error) = fs::write(original, bytes) {
+        let _ = fs::rename(&retired, original);
+        return Err(format!("无法写入新程序：{error}"));
+    }
     Ok(())
 }
 
-fn script_text(package: &Path, destination: &Path, pid: u32) -> String {
-    // 不用 Get-Process -Id：进程退出后它会直接报错，更新就停在半路，窗口也不会再打开。
-    format!(
-        "$ErrorActionPreference = 'Continue'\n\
-         while (Get-Process -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -eq {pid} }}) {{\n\
-           Start-Sleep -Milliseconds 300\n\
-         }}\n\
-         $copied = $false\n\
-         for ($i = 0; $i -lt 40; $i++) {{\n\
-           try {{\n\
-             Copy-Item -LiteralPath {package} -Destination {destination} -Force -ErrorAction Stop\n\
-             $copied = $true\n\
-             break\n\
-           }} catch {{ Start-Sleep -Milliseconds 250 }}\n\
-         }}\n\
-         if ($copied) {{\n\
-           Start-Process -FilePath {destination}\n\
-         }} elseif (Test-Path -LiteralPath {destination}) {{\n\
-           Start-Process -FilePath {destination}\n\
-           '无法替换正在使用的程序' | Out-File -FilePath (Join-Path $env:TEMP 'opaste-update.log')\n\
-         }}\n",
-        pid = pid,
-        package = ps_literal(package),
-        destination = ps_literal(destination),
-    )
-}
-
-fn ps_literal(path: &Path) -> String {
-    format!("'{}'", path.display().to_string().replace('\'', "''"))
+pub(super) fn remove_retired(current: &Path) {
+    let _ = fs::remove_file(current.with_file_name("opaste.update-old.exe"));
 }
 
 fn locate(url: &str) -> Result<(u32, String), String> {
@@ -704,6 +664,19 @@ unsafe fn paint_progress(dc: HDC, hwnd: HWND, view: &View) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_program_keeps_the_new_bytes_at_the_original_path() {
+        let dir = std::env::temp_dir().join(format!("opaste-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("opaste.exe");
+        fs::write(&original, b"MZ-old").unwrap();
+        swap_in(b"MZ-new", &original).unwrap();
+        assert_eq!(fs::read(&original).unwrap(), b"MZ-new");
+        assert_eq!(fs::read(dir.join("opaste.update-old.exe")).unwrap(), b"MZ-old");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_a_newer_official_package_is_offered() {

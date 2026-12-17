@@ -46,11 +46,12 @@ fn main() -> std::process::ExitCode {
         Some("--smoke-test") => isolated(50, true),
         Some("--probe") => isolated(68_000, false),
         Some("--panel-probe") => isolated(12_000, true),
-        None if arg.is_none() => run(),
+        Some("--after-update") => run(true),
+        None => run(false),
         _ => Err("参数无效".into()),
     };
     if let Err(error) = result {
-        if arg.is_none() {
+        if arg.is_none() || mode == Some("--after-update") {
             tray::message(&error, MB_ICONERROR);
         }
         return std::process::ExitCode::FAILURE;
@@ -78,16 +79,12 @@ fn recording_enabled(dir: &Path) -> Result<bool, String> {
     }
 }
 
-fn run() -> Result<(), String> {
-    let mutex = unsafe { CreateMutexW(null(), 0, w!("Local\\OPaste.SingleInstance")) };
-    if mutex.is_null() {
-        return Err("无法检查程序是否已启动".into());
-    }
-    let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-    let _instance = unsafe { OwnedHandle::from_raw_handle(mutex) };
-    if already_running {
-        tray::message("OPaste 已运行，请从系统托盘打开。", MB_ICONINFORMATION);
+fn run(after_update: bool) -> Result<(), String> {
+    let Some(instance) = single_instance(after_update)? else {
         return Ok(());
+    };
+    if let Ok(path) = std::env::current_exe() {
+        update::remove_retired(&path);
     }
 
     let dir = data_dir()?;
@@ -98,9 +95,45 @@ fn run() -> Result<(), String> {
     app.tray.display(true)?;
     app.tray.register_keys();
     update::check_later(app.tray.hwnd);
-    let result = app.pump(false);
-    app.writer.finish()?;
+    let (result, relaunch) = shutdown(app);
+    drop(instance);
+    if let Some(path) = relaunch {
+        let _ = std::process::Command::new(path).arg("--after-update").spawn();
+    }
     result
+}
+
+fn shutdown(mut app: App) -> (Result<(), String>, Option<PathBuf>) {
+    let pump = app.pump(false);
+    let relaunch = app.relaunch.take();
+    let finished = app.writer.finish();
+    let result = match (pump, finished) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    };
+    (result, relaunch)
+}
+
+/// 更新交接时旧进程可能还握着锁。新进程稍等一下，避免刚打开就因为“已在运行”退出。
+fn single_instance(wait: bool) -> Result<Option<OwnedHandle>, String> {
+    let attempts = if wait { 50 } else { 1 };
+    for _ in 0..attempts {
+        let mutex = unsafe { CreateMutexW(null(), 0, w!("Local\\OPaste.SingleInstance")) };
+        if mutex.is_null() {
+            return Err("无法检查程序是否已启动".into());
+        }
+        let already_running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if !already_running {
+            return Ok(Some(unsafe { OwnedHandle::from_raw_handle(mutex) }));
+        }
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(mutex) };
+        if !wait {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    tray::message("OPaste 已运行，请从系统托盘打开。", MB_ICONINFORMATION);
+    Ok(None)
 }
 
 /// 复用正式的窗口、数据库、工作线程和消息循环，不读取用户目录、桌面或剪贴板。
@@ -183,6 +216,7 @@ struct App {
     recognition: Option<PendingOcr>,
     thumbnails: Option<Receiver<(i64, Bitmap)>>,
     update_offer: Option<update::Offer>,
+    relaunch: Option<PathBuf>,
 }
 
 impl App {
@@ -209,6 +243,7 @@ impl App {
             recognition: None,
             thumbnails: None,
             update_offer: None,
+            relaunch: None,
         })
     }
 
@@ -437,7 +472,7 @@ impl App {
         if !tray::confirm(&question) {
             return Ok(());
         }
-        update::stage(&offer)?;
+        self.relaunch = Some(update::stage(&offer)?);
         unsafe { PostQuitMessage(0) };
         Ok(())
     }
