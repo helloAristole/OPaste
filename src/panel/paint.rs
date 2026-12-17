@@ -547,13 +547,10 @@ impl Paint {
         let menu = self.more_menu(view)?;
         let (_, row) = self.show_entry(menu, view)?;
         let p = |n| self.px(n);
-        let width = p(168);
+        // 窄面板缩短分类名，保留两级菜单各自的点击区域。
+        let width = p(168).min(menu.left - p(8));
         let height = p(12) + view.hidden_filters.len() as i32 * p(36);
-        let left = if menu.left >= width {
-            menu.left - width + p(4)
-        } else {
-            (menu.right - p(4)).min(self.surface.width - width - p(8))
-        };
+        let left = menu.left - width;
         let top = row.top - p(6);
         let top = if top + height > self.surface.height - p(8) {
             (self.surface.height - p(8) - height).max(p(8))
@@ -1109,10 +1106,9 @@ impl Paint {
                 }
             }
         }
-        self.paint_more_text(dc, view);
     }
 
-fn filter_name(view: &View, filter: Filter) -> String {
+    fn filter_name(view: &View, filter: Filter) -> String {
         match filter {
             Filter::All => "全部".into(),
             Filter::Favorites => "收藏".into(),
@@ -1126,10 +1122,7 @@ fn filter_name(view: &View, filter: Filter) -> String {
         }
     }
 
-    unsafe fn paint_more_text(&self, dc: HDC, view: &View) {
-        let Some(menu) = self.more_menu(view) else {
-            return;
-        };
+    unsafe fn paint_more_text(&self, dc: HDC, view: &View, menu: RECT) {
         let p = |n| self.px(n);
         let t = tone();
         SelectObject(dc, self.edit_font());
@@ -1225,16 +1218,26 @@ fn filter_name(view: &View, filter: Filter) -> String {
             for i in self.rows(view) {
                 self.card_background(&mut canvas, view, i);
             }
-            if let Some(menu) = self.more_menu(view) {
+        }
+        unsafe { self.content(view) };
+        if let Some(menu) = self.more_menu(view) {
+            // 等卡片文字、时间和缩略图全部写入后，再用菜单底色覆盖它们。
+            unsafe { GdiFlush() };
+            {
+                let pixels =
+                    unsafe { std::slice::from_raw_parts_mut(s.bits, (s.width * s.height) as usize) };
+                let mut canvas = Canvas {
+                    width: s.width,
+                    pixels,
+                };
                 self.paint_menu_chrome(&mut canvas, view, menu, true);
                 if let Some(submenu) = self.show_menu(view) {
                     self.paint_menu_chrome(&mut canvas, view, submenu, false);
                 }
             }
-        }
-        unsafe {
-            self.content(view);
-            self.tooltip(view);
+            unsafe { self.paint_more_text(s.dc, view, menu) };
+        } else {
+            unsafe { self.tooltip(view) };
         }
     }
 
@@ -1728,6 +1731,39 @@ mod tests {
         assert_eq!(panel.hit(&view, cancel_x, cancel_y), Hit::CancelClear);
         assert_eq!(panel.hit(&view, confirm_x, confirm_y), Hit::ConfirmClear);
         assert_eq!(panel.hit(&view, menu.left + 8, menu.top + 8), Hit::Nothing);
+    }
+
+    #[test]
+    fn card_content_cannot_show_through_menus() {
+        for width in [MIN_WIDTH, 440] {
+            let panel = Paint::new(width, 760, 96).unwrap();
+            let mut view = history();
+            view.more_open = true;
+            view.hidden_filters = vec![Filter::Files, Filter::Images];
+            for (show, confirm) in [(false, false), (true, false), (false, true)] {
+                view.show_open = show;
+                view.more_confirm = confirm;
+                let menu = panel.more_menu(&view).unwrap();
+                let submenu = panel.show_menu(&view);
+                view.rows[3].label = "会议纪要".repeat(60);
+                let full = panel.sample(&view);
+                view.rows[3].label.clear();
+                let empty = panel.sample(&view);
+                assert_ne!(full.pixels, empty.pixels);
+                for area in [Some(menu), submenu].into_iter().flatten() {
+                    let inner = inset(area, 8);
+                    for y in inner.top..inner.bottom {
+                        let start = ((y * width + inner.left) * 4) as usize;
+                        let end = ((y * width + inner.right) * 4) as usize;
+                        assert!(full.pixels[start..end] == empty.pixels[start..end],
+                            "卡片正文穿透菜单：width={width}, y={y}");
+                    }
+                }
+                if let Some(submenu) = submenu {
+                    assert!(submenu.right <= menu.left);
+                }
+            }
+        }
     }
 
     #[test]
