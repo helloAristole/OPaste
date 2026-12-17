@@ -546,7 +546,7 @@ impl Paint {
         }
         let menu = self.more_menu(view)?;
         let p = |n| self.px(n);
-        let width = p(108).min(menu.right - menu.left);
+        let width = p(112).min(menu.right - menu.left);
         let height = p(8) + view.hidden_filters.len() as i32 * p(24);
         let left = menu.right - width;
         let mut top = menu.bottom - p(4);
@@ -1163,11 +1163,16 @@ impl Paint {
         let Some(submenu) = self.show_menu(view) else {
             return;
         };
-        SelectObject(dc, self.small.0);
+        SelectObject(dc, self.edit.0);
         for (hit, row) in self.show_rows(submenu, view) {
             let Hit::Restore(filter) = hit else { continue };
-            let label = rect(row.left + p(6), row.top, row.right - row.left - p(10), row.bottom - row.top);
-            text(dc, label, &Self::filter_name(view, filter), t.ink, DT_LEFT);
+            let label = rect(
+                row.left + p(8),
+                row.top,
+                row.right - row.left - p(14),
+                row.bottom - row.top,
+            );
+            text(dc, label, &Self::filter_name(view, filter), t.on_tooltip, DT_LEFT);
         }
     }
 
@@ -1175,8 +1180,13 @@ impl Paint {
         let p = |n| self.px(n);
         let t = tone();
         let radius = if primary { p(14) } else { p(8) };
-        canvas.round(menu, radius, t.line);
-        canvas.round(inset(menu, p(1)), radius - 1, t.card);
+        if primary {
+            canvas.round(menu, radius, t.line);
+            canvas.round(inset(menu, p(1)), radius - 1, t.card);
+        } else {
+            // 卡片正文也是深色字。二级菜单用深底浅字，避免贴在一起分不出来。
+            canvas.round(menu, radius, t.tooltip);
+        }
         let rows: Vec<(Hit, RECT)> = if primary {
             self.more_rows(menu, view.more_confirm)
                 .into_iter()
@@ -1187,12 +1197,14 @@ impl Paint {
         };
         for (hit, row) in rows {
             let hovered = view.hover == hit || (hit == Hit::ShowHidden && view.show_open);
-            let color = match (hit, hovered) {
-                (Hit::ConfirmClear, true) => 0xb42b39,
-                (Hit::ConfirmClear, false) => 0xcd3946,
-                (Hit::CancelClear, true) => 0xe1ecff,
-                (Hit::CancelClear, false) => 0xedf1f7,
-                (_, true) => t.hover,
+            let color = match (hit, hovered, primary) {
+                (Hit::ConfirmClear, true, _) => 0xb42b39,
+                (Hit::ConfirmClear, false, _) => 0xcd3946,
+                (Hit::CancelClear, true, _) => 0xe1ecff,
+                (Hit::CancelClear, false, _) => 0xedf1f7,
+                (_, true, false) => t.blue,
+                (_, true, true) => t.hover,
+                (_, false, false) => t.tooltip,
                 _ => t.card,
             };
             if color != t.card {
@@ -1762,7 +1774,7 @@ mod tests {
                     assert!(submenu.top >= menu.bottom - panel.px(8));
                     assert!(submenu.bottom > menu.bottom);
                     assert!(submenu.right <= menu.right);
-                    assert!(submenu.right - submenu.left <= panel.px(108));
+                    assert!(submenu.right - submenu.left <= panel.px(112));
                 }
             }
         }
@@ -1797,11 +1809,20 @@ mod tests {
             Hit::Restore(Filter::Files)
         );
         let image = panel.sample(&view);
-        let ink = (file.top..file.bottom)
+        let light = (file.top..file.bottom)
             .flat_map(|y| (file.left..file.right).map(move |x| (x, y)))
-            .filter(|&(x, y)| image.pixels[((y * 440 + x) * 4) as usize] < 80)
+            .filter(|&(x, y)| {
+                let pixel = &image.pixels[((y * 440 + x) * 4) as usize..][..3];
+                pixel.iter().all(|channel| *channel > 200)
+            })
             .count();
-        assert!(ink > 20, "二级菜单里的分类名要能看清");
+        assert!(light > 12, "二级菜单要用浅色字，才能和正文分开");
+        let ground = &image.pixels
+            [(((submenu.top + 3) * 440 + submenu.left + 20) * 4) as usize..][..3];
+        assert!(
+            ground.iter().all(|channel| *channel < 80),
+            "二级菜单底色要深，避免和白卡片融在一起"
+        );
     }
 
     #[test]
