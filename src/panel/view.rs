@@ -12,6 +12,7 @@ pub(super) enum Hit {
     PinWindow,
     More,
     Filter(Filter),
+    ShowHidden,
     Restore(Filter),
     AddGroup,
     Row(usize),
@@ -54,6 +55,8 @@ pub(crate) struct View {
     pub(super) delete_focused: bool,
     pub(super) more_open: bool,
     pub(super) more_confirm: bool,
+    /// 「显示」的二级菜单。没有隐藏项时不会打开。
+    pub(super) show_open: bool,
     pub filter: Filter,
     pub groups: Vec<Group>,
     /// 顶部分类的显示顺序。空表示还没读过保存的顺序，绘制时用原来的默认排列。
@@ -107,6 +110,7 @@ impl View {
         self.delete_focused = false;
         self.more_open = false;
         self.more_confirm = false;
+        self.show_open = false;
         self.filter = filter;
         self.query = query.to_owned();
         Ok(())
@@ -182,6 +186,7 @@ impl Default for View {
             delete_focused: false,
             more_open: false,
             more_confirm: false,
+            show_open: false,
             filter: Filter::All,
             groups: Vec::new(),
             bar: Vec::new(),

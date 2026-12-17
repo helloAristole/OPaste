@@ -484,6 +484,14 @@ impl Window {
             unsafe { TrackMouseEvent(&mut track) };
         }
         self.view.hover = hit;
+        if self.view.more_open && !self.view.more_confirm {
+            let next = match hit {
+                Hit::ShowHidden | Hit::Restore(_) => !self.view.hidden_filters.is_empty(),
+                Hit::Nothing => self.view.show_open,
+                _ => false,
+            };
+            self.view.show_open = next;
+        }
         if let Some(preview) = &self.preview {
             if hit == Hit::Nothing
                 || hit
@@ -825,10 +833,13 @@ impl Window {
                                 | Hit::ConfirmClear
                                 | Hit::CancelClear
                                 | Hit::MenuSettings
+                                | Hit::ShowHidden
+                                | Hit::Restore(_)
                         )
                     {
                         self.view.more_open = false;
                         self.view.more_confirm = false;
+                        self.view.show_open = false;
                     }
                     if self.view.hover != hit {
                         self.dismiss_preview();
@@ -863,9 +874,14 @@ impl Window {
         }
         let list = msg.hwnd == self.hwnd;
         match key {
+            VK_ESCAPE if self.view.show_open => {
+                self.view.show_open = false;
+                self.redraw();
+            }
             VK_ESCAPE if self.view.more_open => {
                 self.view.more_open = false;
                 self.view.more_confirm = false;
+                self.view.show_open = false;
                 self.redraw();
             }
             VK_ESCAPE if unsafe { GetWindowTextLengthW(self.edit) } > 0 => {
@@ -985,27 +1001,37 @@ impl Window {
             Hit::Delete(_) => return Ok(self.action(DELETE)),
             Hit::CancelDelete | Hit::ConfirmDelete => return Ok(Action::Handled),
             Hit::AddGroup => self.new_group(false)?,
+            Hit::ShowHidden => {
+                self.view.show_open = !self.view.hidden_filters.is_empty();
+            }
             Hit::Restore(filter) => {
                 restore_filter(&mut self.view, filter);
                 self.view.more_open = false;
+                self.view.show_open = false;
                 save_toolbar();
             }
             Hit::More => {
                 self.view.more_open = !self.view.more_open;
                 self.view.more_confirm = false;
+                self.view.show_open = false;
             }
-            Hit::ClearRecords => self.view.more_confirm = true,
+            Hit::ClearRecords => {
+                self.view.more_confirm = true;
+                self.view.show_open = false;
+            }
             Hit::CancelClear => self.view.more_confirm = false,
             Hit::ConfirmClear => {
                 db.clear_filter(self.view.filter)?;
                 self.view.more_open = false;
                 self.view.more_confirm = false;
+                self.view.show_open = false;
                 self.refresh(db)?;
                 return Ok(Action::Handled);
             }
             Hit::MenuSettings => {
                 self.view.more_open = false;
                 self.view.more_confirm = false;
+                self.view.show_open = false;
                 self.redraw();
                 return Ok(Action::Settings);
             }

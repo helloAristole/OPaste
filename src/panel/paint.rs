@@ -485,10 +485,11 @@ impl Paint {
         let p = |n| self.px(n);
         let button = self.more_button();
         let width = p(196);
-        let extra = if view.more_confirm {
+        // 有隐藏项时只加一行「显示」，具体分类放在旁边的二级菜单里。
+        let extra = if view.more_confirm || view.hidden_filters.is_empty() {
             0
         } else {
-            view.hidden_filters.len() as i32
+            1
         };
         let height = if view.more_confirm {
             p(118)
@@ -522,10 +523,47 @@ impl Paint {
         }
     }
 
-    fn restore_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
-        if view.more_confirm {
-            return Vec::new();
+    fn show_entry(&self, menu: RECT, view: &View) -> Option<(Hit, RECT)> {
+        if view.more_confirm || view.hidden_filters.is_empty() {
+            return None;
         }
+        let p = |n| self.px(n);
+        Some((
+            Hit::ShowHidden,
+            rect(
+                menu.left + p(6),
+                menu.top + p(6) + 2 * p(36),
+                menu.right - menu.left - p(12),
+                p(36),
+            ),
+        ))
+    }
+
+    /// 二级菜单贴在一级菜单左侧，避免再往下盖住卡片正文。
+    pub(super) fn show_menu(&self, view: &View) -> Option<RECT> {
+        if !view.show_open || view.more_confirm || view.hidden_filters.is_empty() {
+            return None;
+        }
+        let menu = self.more_menu(view)?;
+        let (_, row) = self.show_entry(menu, view)?;
+        let p = |n| self.px(n);
+        let width = p(168);
+        let height = p(12) + view.hidden_filters.len() as i32 * p(36);
+        let left = if menu.left >= width {
+            menu.left - width + p(4)
+        } else {
+            (menu.right - p(4)).min(self.surface.width - width - p(8))
+        };
+        let top = row.top - p(6);
+        let top = if top + height > self.surface.height - p(8) {
+            (self.surface.height - p(8) - height).max(p(8))
+        } else {
+            top
+        };
+        Some(rect(left, top, width, height))
+    }
+
+    fn show_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
         let p = |n| self.px(n);
         view.hidden_filters
             .iter()
@@ -535,7 +573,7 @@ impl Paint {
                     Hit::Restore(*filter),
                     rect(
                         menu.left + p(6),
-                        menu.top + p(6) + (i as i32 + 2) * p(36),
+                        menu.top + p(6) + i as i32 * p(36),
                         menu.right - menu.left - p(12),
                         p(36),
                     ),
@@ -549,12 +587,22 @@ impl Paint {
         if !inside(rect(0, 0, self.surface.width, self.surface.height)) {
             return Hit::Nothing;
         }
+        if let Some(menu) = self.show_menu(view) {
+            if inside(menu) {
+                for (hit, row) in self.show_rows(menu, view) {
+                    if inside(row) {
+                        return hit;
+                    }
+                }
+                return Hit::ShowHidden;
+            }
+        }
         if let Some(menu) = self.more_menu(view) {
             if inside(menu) {
                 for (hit, row) in self
                     .more_rows(menu, view.more_confirm)
                     .into_iter()
-                    .chain(self.restore_rows(menu, view))
+                    .chain(self.show_entry(menu, view))
                 {
                     if inside(row) {
                         return hit;
@@ -768,6 +816,10 @@ impl Paint {
     }
 
     unsafe fn tooltip(&self, view: &View) {
+        // 菜单打开时提示会压在卡片正文上，字和内容叠在一起。
+        if view.more_open {
+            return;
+        }
         let hint = match view.hover {
             Hit::Filter(Filter::Group(id)) => {
                 view.group(id).map_or("", |group| group.name.as_str())
@@ -778,7 +830,7 @@ impl Paint {
             Hit::Filter(Filter::Files) => "文件",
             Hit::Filter(Filter::Favorites) => "收藏",
             Hit::AddGroup => "新建分组",
-            Hit::Restore(_) => "重新显示这个入口",
+            Hit::ShowHidden | Hit::Restore(_) => return,
             Hit::PinWindow if view.pinned => "取消固定面板",
             Hit::PinWindow => "固定面板",
             Hit::More => "更多",
@@ -1114,15 +1166,45 @@ fn filter_name(view: &View, filter: Filter) -> String {
             let [(_, clear), (_, settings)] = self.more_rows(menu, false);
             text(dc, clear, "清空当前所有记录", 0xc53943, DT_LEFT);
             text(dc, settings, "设置", t.ink, DT_LEFT);
-            for (hit, row) in self.restore_rows(menu, view) {
-                let Hit::Restore(filter) = hit else { continue };
-                text(
-                    dc,
-                    row,
-                    &format!("显示 {}", Self::filter_name(view, filter)),
-                    t.ink,
-                    DT_LEFT,
-                );
+            if let Some((_, row)) = self.show_entry(menu, view) {
+                text(dc, row, "显示", t.ink, DT_LEFT);
+                text(dc, row, "‹", t.muted, DT_RIGHT);
+            }
+        }
+        let Some(submenu) = self.show_menu(view) else {
+            return;
+        };
+        for (hit, row) in self.show_rows(submenu, view) {
+            let Hit::Restore(filter) = hit else { continue };
+            text(dc, row, &Self::filter_name(view, filter), t.ink, DT_LEFT);
+        }
+    }
+
+    fn paint_menu_chrome(&self, canvas: &mut Canvas<'_>, view: &View, menu: RECT, primary: bool) {
+        let p = |n| self.px(n);
+        let t = tone();
+        canvas.round(menu, p(14), t.line);
+        canvas.round(inset(menu, p(1)), p(13), t.card);
+        let rows: Vec<(Hit, RECT)> = if primary {
+            self.more_rows(menu, view.more_confirm)
+                .into_iter()
+                .chain(self.show_entry(menu, view))
+                .collect()
+        } else {
+            self.show_rows(menu, view)
+        };
+        for (hit, row) in rows {
+            let hovered = view.hover == hit || (hit == Hit::ShowHidden && view.show_open);
+            let color = match (hit, hovered) {
+                (Hit::ConfirmClear, true) => 0xb42b39,
+                (Hit::ConfirmClear, false) => 0xcd3946,
+                (Hit::CancelClear, true) => 0xe1ecff,
+                (Hit::CancelClear, false) => 0xedf1f7,
+                (_, true) => t.hover,
+                _ => t.card,
+            };
+            if color != t.card {
+                canvas.round(row, p(8), color);
             }
         }
     }
@@ -1144,27 +1226,9 @@ fn filter_name(view: &View, filter: Filter) -> String {
                 self.card_background(&mut canvas, view, i);
             }
             if let Some(menu) = self.more_menu(view) {
-                let p = |n| self.px(n);
-                let t = tone();
-                canvas.round(menu, p(14), t.line);
-                canvas.round(inset(menu, p(1)), p(13), t.card);
-                for (hit, row) in self
-                    .more_rows(menu, view.more_confirm)
-                    .into_iter()
-                    .chain(self.restore_rows(menu, view))
-                {
-                    let hovered = view.hover == hit;
-                    let color = match (hit, hovered) {
-                        (Hit::ConfirmClear, true) => 0xb42b39,
-                        (Hit::ConfirmClear, false) => 0xcd3946,
-                        (Hit::CancelClear, true) => 0xe1ecff,
-                        (Hit::CancelClear, false) => 0xedf1f7,
-                        (_, true) => t.hover,
-                        _ => t.card,
-                    };
-                    if color != t.card {
-                        canvas.round(row, p(8), color);
-                    }
+                self.paint_menu_chrome(&mut canvas, view, menu, true);
+                if let Some(submenu) = self.show_menu(view) {
+                    self.paint_menu_chrome(&mut canvas, view, submenu, false);
                 }
             }
         }
@@ -1664,6 +1728,39 @@ mod tests {
         assert_eq!(panel.hit(&view, cancel_x, cancel_y), Hit::CancelClear);
         assert_eq!(panel.hit(&view, confirm_x, confirm_y), Hit::ConfirmClear);
         assert_eq!(panel.hit(&view, menu.left + 8, menu.top + 8), Hit::Nothing);
+    }
+
+    #[test]
+    fn hidden_filters_open_from_a_side_menu() {
+        let panel = Paint::new(440, 760, 96).unwrap();
+        let mut view = history();
+        view.more_open = true;
+        assert!(panel.show_entry(panel.more_menu(&view).unwrap(), &view).is_none());
+        view.hidden_filters = vec![Filter::Files, Filter::Images];
+        let menu = panel.more_menu(&view).unwrap();
+        let (_, entry) = panel.show_entry(menu, &view).unwrap();
+        let (x, y) = ((entry.left + entry.right) / 2, (entry.top + entry.bottom) / 2);
+        assert_eq!(panel.hit(&view, x, y), Hit::ShowHidden);
+        assert!(menu.bottom <= entry.bottom + 16);
+        view.show_open = true;
+        let submenu = panel.show_menu(&view).unwrap();
+        assert!(submenu.right <= menu.left + 8);
+        let rows = panel.show_rows(submenu, &view);
+        let file = rows[0].1;
+        assert_eq!(
+            panel.hit(
+                &view,
+                (file.left + file.right) / 2,
+                (file.top + file.bottom) / 2
+            ),
+            Hit::Restore(Filter::Files)
+        );
+        let image = panel.sample(&view);
+        let ink = (file.top..file.bottom)
+            .flat_map(|y| (file.left..file.right).map(move |x| (x, y)))
+            .filter(|&(x, y)| image.pixels[((y * 440 + x) * 4) as usize] < 80)
+            .count();
+        assert!(ink > 20, "二级菜单里的分类名要能看清");
     }
 
     #[test]
