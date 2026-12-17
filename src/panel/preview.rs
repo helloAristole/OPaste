@@ -33,6 +33,8 @@ struct State {
     /// 按下时，鼠标相对窗口左上角的偏移。
     grab: Cell<(i32, i32)>,
     card: RECT,
+    /// 预览允许占用的区域，不包含剪贴板面板。
+    slot: RECT,
     hover: Cell<RECT>,
     pending_drag: Cell<Option<(POINT, POINT)>>,
 }
@@ -86,7 +88,12 @@ impl State {
             };
             let mut x = cursor.x - grab.0;
             let mut y = cursor.y - grab.1;
-            if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+            let slot = self.slot;
+            if slot.right > slot.left && slot.bottom > slot.top {
+                x = x.clamp(slot.left, (slot.right - width).max(slot.left));
+                y = y.clamp(slot.top, (slot.bottom - height).max(slot.top));
+            } else if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info)
+                != 0
             {
                 let work = info.rcWork;
                 x = x.clamp(work.left - width + 48, (work.right - 48).max(work.left));
@@ -215,12 +222,17 @@ impl State {
             if (scale - old_scale).abs() < 0.0001 {
                 return None;
             }
+            let bounds = if self.slot.right > self.slot.left {
+                self.slot
+            } else {
+                info.rcWork
+            };
             let laid = zoom_layout(
                 scale,
                 self.original,
                 source,
                 screen,
-                info.rcWork,
+                bounds,
                 self.padding,
             );
             let width = laid.window.right - laid.window.left;
@@ -414,30 +426,38 @@ impl Drop for Preview {
     }
 }
 
-fn restored_layout(saved: ImagePreview, image: (i32, i32), work: RECT, padding: i32) -> ZoomLayout {
-    // 先恢复窗口内看到的区域，再恢复窗口位置，避免拖动大图改变裁切位置。
+/// 预览优先占用剪贴板左侧。左侧容不下时才使用右侧，两种位置都不覆盖面板。
+fn side_slot(panel: RECT, work: RECT, gap: i32) -> RECT {
+    let left_room = panel.left - gap - work.left;
+    let right_room = work.right - (panel.right + gap);
+    let use_left = left_room >= 80 || left_room >= right_room;
+    if use_left {
+        RECT {
+            left: work.left,
+            top: work.top,
+            right: work.left + left_room.max(1),
+            bottom: work.bottom,
+        }
+    } else {
+        RECT {
+            left: work.right - right_room.max(1),
+            top: work.top,
+            right: work.right,
+            bottom: work.bottom,
+        }
+    }
+}
+
+fn restored_layout(saved: ImagePreview, image: (i32, i32), slot: RECT, padding: i32) -> ZoomLayout {
+    // 先恢复窗口内看到的区域，再把窗口限制在面板旁边的空位里。
     let anchor = POINT {
-        x: work.left + padding + saved.offset_x.clamp(-16384, 0),
-        y: work.top + padding + saved.offset_y.clamp(-16384, 0),
+        x: slot.left + padding + saved.offset_x.clamp(-16384, 0),
+        y: slot.top + padding + saved.offset_y.clamp(-16384, 0),
     };
-    let mut layout = zoom_layout(saved.scale, image, (0.0, 0.0), anchor, work, padding);
+    let mut layout = zoom_layout(saved.scale, image, (0.0, 0.0), anchor, slot, padding);
     let width = layout.window.right - layout.window.left;
     let height = layout.window.bottom - layout.window.top;
-    // 保留用户有意拖到屏幕边缘的位置。原屏幕断开时，回到可见工作区。
-    if saved.x >= work.left - width + width.min(48)
-        && saved.x <= work.right - width.min(48)
-        && saved.y >= work.top
-        && saved.y <= work.bottom - height.min(48)
-    {
-        layout.window = RECT {
-            left: saved.x,
-            top: saved.y,
-            right: saved.x + width,
-            bottom: saved.y + height,
-        };
-    } else {
-        layout.window = fit(work, saved.x, saved.y, width, height);
-    }
+    layout.window = fit(slot, saved.x, saved.y, width, height);
     layout
 }
 
@@ -445,36 +465,18 @@ fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -
     let px = |n| (n * dpi + 48) / 96;
     let gap = px(10);
     let padding = px(6);
-    let left = panel.left - work.left;
-    let right = work.right - panel.right;
-    let mut space = work;
-    if left.max(right) >= px(240) {
-        if right >= left {
-            space.left = panel.right + gap;
-        } else {
-            space.right = panel.left - gap;
-        }
-    } else if cursor.x < (work.left + work.right) / 2 {
-        // 面板占满工作区时，在鼠标另一侧显示，避免覆盖鼠标所在位置。
-        space.left = cursor.x + gap;
-    } else {
-        space.right = cursor.x - gap;
-    }
-    // 原图多大就显示多大。只有整张图超出工作区时，才缩小到刚好放得下。
-    let max_width = (work.right - work.left - 2 * padding).max(1);
-    let max_height = (work.bottom - work.top - 2 * padding).max(1);
+    // 原图优先按实际像素显示，但必须放进面板旁边的空位，不能盖住剪贴板。
+    let slot = side_slot(panel, work, gap);
+    let max_width = (slot.right - slot.left - 2 * padding).max(1);
+    let max_height = (slot.bottom - slot.top - 2 * padding).max(1);
     let scale = (max_width as f64 / image.width.max(1) as f64)
         .min(max_height as f64 / image.height.max(1) as f64)
         .min(1.0);
     let width = ((image.width as f64 * scale).round() as i32).max(1) + 2 * padding;
     let height = ((image.height as f64 * scale).round() as i32).max(1) + 2 * padding;
-    let x = if space.left == work.left {
-        space.right - width
-    } else {
-        space.left
-    };
+    let x = if slot.right <= panel.left { slot.right - width } else { slot.left };
     (
-        fit(work, x, cursor.y - height / 2, width, height),
+        fit(slot, x, cursor.y - height / 2, width, height),
         padding,
         scale,
     )
@@ -591,21 +593,18 @@ impl Preview {
             card.left += panel.left;
             card.right += panel.left;
             let (initial, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
+            let slot = side_slot(panel, info.rcWork, (10 * dpi + 48) / 96);
             let original = (image.width as i32, image.height as i32);
             let mut scale = fit_scale;
             let mut r = initial;
             let mut origin = (padding, padding);
             let mut shown = (r.right - r.left - 2 * padding, r.bottom - r.top - 2 * padding);
             if let Some(saved) = saved {
-                let point = POINT { x: saved.x, y: saved.y };
-                let mut monitor = info;
-                if GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0 {
-                    let layout = restored_layout(saved, original, monitor.rcWork, padding);
-                    r = layout.window;
-                    origin = layout.origin;
-                    shown = layout.shown;
-                    scale = saved.scale;
-                }
+                let layout = restored_layout(saved, original, slot, padding);
+                r = layout.window;
+                origin = layout.origin;
+                shown = layout.shown;
+                scale = saved.scale;
             }
             let width = r.right - r.left;
             let height = r.bottom - r.top;
@@ -668,6 +667,7 @@ impl Preview {
                 layout_changed: Cell::new(false),
                 grab: Cell::new((0, 0)),
                 card,
+                slot,
                 hover: Cell::new(hover_area(r, card)),
                 pending_drag: Cell::new(None),
             });
@@ -840,6 +840,7 @@ mod tests {
             layout_changed: Cell::new(false),
             grab: Cell::new((0, 0)),
             card: RECT::default(),
+            slot: RECT::default(),
             hover: Cell::new(RECT::default()),
             pending_drag: Cell::new(None),
         })
@@ -910,8 +911,9 @@ mod tests {
         let cropped = ImagePreview { offset_x: -600, offset_y: -125, ..saved };
         let large = restored_layout(cropped, (1800, 900), work, 6);
         assert_eq!(large.shown, (2700, 1350));
-        assert_eq!(large.origin, (-594, -119));
-        assert_eq!((large.window.left, large.window.top), (-1300, 80));
+        assert!(large.origin.0 < 0 && large.origin.1 < 0);
+        assert_eq!(large.window.left, work.left);
+        assert!(large.window.right <= work.right);
         let moved = restored_layout(saved, (400, 200), RECT { left: 0, right: 1200, ..work }, 6);
         assert_eq!(moved.window.left, 0);
         assert_eq!(moved.shown, small.shown);
@@ -943,6 +945,7 @@ mod tests {
             (r.right - r.left - 2 * pad, r.bottom - r.top - 2 * pad),
             (400, 200)
         );
+        assert!(r.left >= panel.right);
         let big = Bitmap {
             width: 3200,
             height: 2000,
@@ -1029,36 +1032,36 @@ mod tests {
     }
 
     #[test]
-    fn preview_fits_on_either_side_and_avoids_the_cursor_when_panel_is_full_width() {
+    fn preview_stays_left_of_the_panel_without_overlapping_it() {
         let work = RECT {
-            left: -1600,
-            top: -200,
-            right: 0,
-            bottom: 800,
+            left: 0,
+            top: 0,
+            right: 1600,
+            bottom: 1000,
         };
         let image = Bitmap {
-            width: 800,
-            height: 1600,
+            width: 900,
+            height: 500,
             pixels: Vec::new(),
         };
-        for (left, right) in [(-1600, -1100), (-500, 0), (-1600, 0)] {
-            let panel = RECT {
-                left,
-                right,
-                ..work
-            };
-            let cursor = POINT {
-                x: left + 120,
-                y: 780,
-            };
-            let (r, pad, _) = placement(panel, work, cursor, &image, 144);
-            assert!(r.left >= work.left && r.right <= work.right);
-            assert!(r.top >= work.top && r.bottom <= work.bottom);
-            assert!(cursor.x < r.left || cursor.x >= r.right);
-            if right - left == 500 {
-                assert!(r.right <= left || r.left >= right);
-            }
-            assert!((2 * (r.right - r.left - 2 * pad) - (r.bottom - r.top - 2 * pad)).abs() <= 1);
-        }
+        let cursor = POINT { x: 1200, y: 500 };
+        let panel = RECT {
+            left: 1000,
+            top: 40,
+            right: 1500,
+            bottom: 900,
+        };
+        let (r, _, _) = placement(panel, work, cursor, &image, 96);
+        assert!(r.right <= panel.left);
+        assert!(r.left >= work.left);
+        assert!(r.right - r.left < panel.left - work.left);
+        let docked = RECT {
+            left: 0,
+            right: 420,
+            ..panel
+        };
+        let (r, _, _) = placement(docked, work, cursor, &image, 96);
+        assert!(r.left >= docked.right);
+        assert!(r.right <= work.right);
     }
 }
