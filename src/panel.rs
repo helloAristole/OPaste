@@ -93,6 +93,7 @@ pub struct Window {
     last_click: Option<i64>,
     preview_id: Option<i64>,
     preview: Option<preview::Preview>,
+    tip: Option<TextTip>,
     prompt: Option<prompt::Dialog>,
     bar_press: Option<(Filter, i32, i32)>,
     bar_drag: bool,
@@ -156,6 +157,7 @@ impl Window {
                 last_click: None,
                 preview_id: None,
             preview: None,
+            tip: None,
             prompt: None,
             bar_press: None,
             bar_drag: false,
@@ -515,11 +517,9 @@ impl Window {
         }
         self.dismiss_preview();
         if let Hit::Row(i) = hit {
-            let row = &self.view.rows[i];
-            // 快速划过列表时不读原图。延迟期间记录可能重排，因此只记 ID。
-            if row.kind == Filter::Images && unsafe { SetTimer(self.hwnd, PREVIEW, 300, None) } != 0
-            {
-                self.preview_id = Some(row.id);
+            // 停一下再打开旁边的全文或原图，快速划过列表时不打断阅读。
+            if unsafe { SetTimer(self.hwnd, PREVIEW, 400, None) } != 0 {
+                self.preview_id = Some(self.view.rows[i].id);
             }
         }
         self.redraw();
@@ -533,6 +533,7 @@ impl Window {
             unsafe { KillTimer(self.hwnd, PREVIEW) };
         }
         self.preview = None;
+        self.tip = None;
     }
 
     fn show_preview(&mut self, db: &History) -> Result<(), String> {
@@ -556,11 +557,21 @@ impl Window {
         if self.view.hover != Hit::Row(i) || self.view.rows[i].id != id {
             return Ok(());
         }
-        if let opaste::Clip::Image(image) = db.get(id)? {
-            let card =
-                FRAME.with_borrow(|frame| frame.as_ref().map(|p| p.card(i - self.view.first)));
-            if let Some(card) = card {
-                self.preview = Some(preview::Preview::show(self.hwnd, id, card, cursor, image)?);
+        match db.get(id)? {
+            opaste::Clip::Image(image) => {
+                let card = FRAME.with_borrow(|frame| {
+                    frame.as_ref().map(|p| p.card(&self.view, i - self.view.first))
+                });
+                if let Some(card) = card {
+                    self.preview = Some(preview::Preview::show(self.hwnd, id, card, cursor, image)?);
+                }
+            }
+            other => {
+                if let Some(text) = clip_text(&other) {
+                    if text.chars().count() > 80 || text.contains('\n') {
+                        self.tip = Some(TextTip::show(self.hwnd, &text)?);
+                    }
+                }
             }
         }
         Ok(())
@@ -789,7 +800,12 @@ impl Window {
                 self.view.drag_swap = None;
                 return Ok(Action::Handled);
             }
-            MOUSE_LEAVE => self.hover(Hit::Nothing),
+            MOUSE_LEAVE => {
+                if self.tip.as_ref().is_some_and(|tip| tip.contains_cursor()) {
+                    return Ok(Action::Handled);
+                }
+                self.hover(Hit::Nothing);
+            }
             WM_MOUSEWHEEL => {
                 self.wheel += (msg.wParam >> 16) as i16 as i32;
                 let steps = self.wheel / 120;
@@ -1428,7 +1444,7 @@ fn relayout(hwnd: HWND, view: &mut View) -> Result<usize, String> {
         }
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let frame = Paint::new(client.right, client.bottom, dpi)?;
-        let visible = frame.visible();
+        let visible = frame.visible(view);
         view.reveal(visible);
         let edit = GetDlgItem(hwnd, SEARCH as i32);
         if !edit.is_null() {
@@ -1632,6 +1648,172 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             position(hwnd, rc);
             PostMessageW(hwnd, RESCALE, 0, 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn clip_text(clip: &opaste::Clip) -> Option<String> {
+    match clip {
+        opaste::Clip::Text(text) | opaste::Clip::Rich { text, .. } => Some(text.clone()),
+        opaste::Clip::Files(files) => Some(files.join("\n")),
+        opaste::Clip::Image(_) => None,
+    }
+}
+
+/// 长文本停在卡片上时，在面板旁边展开原文。列表本身的高度不变。
+struct TextTip {
+    hwnd: HWND,
+}
+
+struct TipText {
+    text: Vec<u16>,
+    scroll: i32,
+    font: HFONT,
+}
+
+impl Drop for TextTip {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+impl TextTip {
+    fn show(owner: HWND, text: &str) -> Result<Self, String> {
+        unsafe {
+            let class = WNDCLASSW {
+                hInstance: GetModuleHandleW(null()),
+                lpszClassName: w!("OPaste.History.Tip"),
+                lpfnWndProc: Some(tip_proc),
+                style: CS_DROPSHADOW,
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err("无法注册文本预览".into());
+            }
+            let mut panel = RECT::default();
+            if GetWindowRect(owner, &mut panel) == 0 {
+                return Err("无法定位文本预览".into());
+            }
+            let dpi = (GetDpiForWindow(owner) as i32).max(96);
+            let px = |n: i32| n * dpi / 96;
+            let width = px(360);
+            let height = px(420);
+            let left = if panel.left - width - px(8) > 0 {
+                panel.left - width - px(8)
+            } else {
+                panel.right + px(8)
+            };
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("OPaste.History.Tip"),
+                w!(""),
+                WS_POPUP,
+                left,
+                panel.top,
+                width,
+                height,
+                owner,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if hwnd.is_null() {
+                return Err("无法打开文本预览".into());
+            }
+            let mut wide_text = wide(text);
+            wide_text.pop();
+            if wide_text.len() > 4000 {
+                wide_text.truncate(4000);
+                wide_text.push('…' as u16);
+            }
+            wide_text.push(0);
+            let font = CreateFontW(
+                -px(15),
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                wide("Microsoft YaHei UI").as_ptr(),
+            );
+            let state = Box::new(TipText {
+                text: wide_text,
+                scroll: 0,
+                font,
+            });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            Ok(Self { hwnd })
+        }
+    }
+
+    fn contains_cursor(&self) -> bool {
+        unsafe {
+            let mut cursor = POINT::default();
+            let mut window = RECT::default();
+            GetCursorPos(&mut cursor) != 0
+                && GetWindowRect(self.hwnd, &mut window) != 0
+                && cursor.x >= window.left
+                && cursor.x < window.right
+                && cursor.y >= window.top
+                && cursor.y < window.bottom
+        }
+    }
+}
+
+unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TipText;
+    match msg {
+        WM_MOUSEWHEEL if !state.is_null() => {
+            (*state).scroll = ((*state).scroll - (wp >> 16) as i16 as i32 / 2).max(0);
+            InvalidateRect(hwnd, null(), 1);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT if !state.is_null() => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            SetDCBrushColor(dc, opaste::colorref(opaste::palette().card));
+            FillRect(dc, &client, GetStockObject(DC_BRUSH));
+            SelectObject(dc, (*state).font);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, opaste::colorref(opaste::palette().ink));
+            client.top -= (*state).scroll;
+            client.left += 12;
+            client.right -= 12;
+            client.bottom += 4000;
+            DrawTextW(
+                dc,
+                (*state).text.as_ptr(),
+                -1,
+                &mut client,
+                DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
+            );
+            EndPaint(hwnd, &paint);
+            0
+        }
+        WM_DESTROY if !state.is_null() => {
+            let state = Box::from_raw(state);
+            if !state.font.is_null() {
+                DeleteObject(state.font);
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

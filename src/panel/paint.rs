@@ -239,6 +239,31 @@ impl Font {
         }
         Ok(Self(font))
     }
+
+    fn mono(height: i32) -> Result<Self, String> {
+        let font = unsafe {
+            CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                wide("Consolas").as_ptr(),
+            )
+        };
+        if font.is_null() {
+            return Self::new(height, FW_NORMAL);
+        }
+        Ok(Self(font))
+    }
 }
 
 impl Drop for Font {
@@ -256,6 +281,7 @@ pub(super) struct Paint {
     brand: Font,
     small: Font,
     edit: Font,
+    mono: Font,
     logo: AppIcon,
     source_logo: AppIcon,
     dpi: i32,
@@ -300,6 +326,7 @@ impl Paint {
             brand: Font::new(px(19), FW_BOLD)?,
             small: Font::new(px(14), FW_NORMAL)?,
             edit: Font::new(px(16), FW_NORMAL)?,
+            mono: Font::mono(px(14))?,
             logo: AppIcon::logo(px(28))?,
             source_logo: AppIcon::logo(px(20))?,
             dpi,
@@ -354,8 +381,67 @@ impl Paint {
         self.edit.0
     }
 
-    pub fn visible(&self) -> usize {
-        self.count
+    pub fn visible(&self, view: &View) -> usize {
+        let shown = self.fitted(view);
+        if view.rows.is_empty() {
+            self.count
+        } else {
+            shown.max(1)
+        }
+    }
+
+    fn body_lines(&self, view: &View, index: usize) -> i32 {
+        let Some(row) = view.rows.get(index) else {
+            return 2;
+        };
+        if row.kind == Filter::Images {
+            return 3;
+        }
+        let text = if row.note.is_empty() {
+            display_preview(row.kind, row.html, &row.label)
+        } else {
+            display_preview(row.kind, row.html, &row.note)
+        };
+        let width = (self.list.right - self.list.left - self.px(24)).max(self.px(40));
+        let per = (width / self.px(16).max(1)).max(4) as usize;
+        let mut lines = 0;
+        for line in text.split('\n') {
+            let count = line.chars().count().max(1);
+            lines += count.div_ceil(per) as i32;
+        }
+        lines.clamp(1, 3)
+    }
+
+    fn row_height(&self, view: &View, index: usize) -> i32 {
+        let lines = self.body_lines(view, index);
+        self.px(28) + lines * self.px(30) + self.px(8)
+    }
+
+    fn fitted(&self, view: &View) -> usize {
+        if view.rows.is_empty() {
+            return self.count;
+        }
+        let gap = self.px(CARD_GAP);
+        let mut y = self.list.top;
+        let mut count = 0;
+        while view.first + count < view.rows.len() && count < PAGE_SIZE {
+            let next = y + self.row_height(view, view.first + count);
+            if next > self.list.bottom && count > 0 {
+                break;
+            }
+            y = next + gap;
+            count += 1;
+        }
+        count
+    }
+
+    fn rows(&self, view: &View) -> std::ops::Range<usize> {
+        let count = if view.rows.is_empty() {
+            self.count
+        } else {
+            self.fitted(view)
+        };
+        view.first..view.first.saturating_add(count).min(view.rows.len())
     }
 
     #[cfg(test)]
@@ -364,18 +450,16 @@ impl Paint {
         (self.surface.width, self.surface.height)
     }
 
-    fn rows(&self, view: &View) -> std::ops::Range<usize> {
-        view.first..view.first.saturating_add(self.count).min(view.rows.len())
-    }
-
-    pub(super) fn card(&self, slot: usize) -> RECT {
+    pub(super) fn card(&self, view: &View, slot: usize) -> RECT {
         let gap = self.px(CARD_GAP);
-        let span = self.list.bottom - self.list.top + gap;
-        // 用累计位置计算，避免非整数缩放时每行舍入误差叠加。
-        let y = |n| self.list.top + span * n as i32 / self.count as i32;
+        let mut top = self.list.top;
+        for i in 0..slot {
+            top += self.row_height(view, view.first + i) + gap;
+        }
+        let height = self.row_height(view, view.first + slot);
         RECT {
-            top: y(slot),
-            bottom: y(slot + 1) - gap,
+            top,
+            bottom: top + height,
             ..self.list
         }
     }
@@ -752,7 +836,7 @@ impl Paint {
             return Hit::Drag;
         }
         for i in self.rows(view) {
-            let card = self.card(i - view.first);
+            let card = self.card(view, i - view.first);
             if !inside(card) {
                 continue;
             }
@@ -885,18 +969,27 @@ impl Paint {
         let p = |n| self.px(n);
         let t = tone();
         let row = &view.rows[i];
-        let card = self.card(i - view.first);
+        let card = self.card(view, i - view.first);
         let hover = view.hover.row() == Some(i);
-        // 键盘选中用浅蓝，鼠标经过用浅灰，两者同时出现时仍能看出回车会粘贴哪一条。
-        let (border, background) = if view.selected == i {
-            (t.blue, t.wash)
+        let (border, background, radius) = if view.selected == i {
+            (t.blue, t.wash, p(10))
         } else if hover {
-            (t.line, t.hover)
+            (t.hover, t.hover, p(10))
         } else {
-            (t.line, t.card)
+            (t.page, t.page, 0)
         };
-        canvas.round(card, p(16), border);
-        canvas.round(inset(card, p(1)), p(15), background);
+        if radius > 0 {
+            canvas.round(card, radius, border);
+            if background != border {
+                canvas.round(inset(card, p(1)), radius - 1, background);
+            }
+        } else {
+            canvas.round(
+                rect(card.left + p(16), card.bottom, card.right - card.left - p(32), p(1)),
+                0,
+                t.line,
+            );
+        }
         if view.deleting == Some(row.id) {
             let icon = rect(card.left + p(12), card.top + p(10), p(28), p(28));
             canvas.round(icon, p(8), 0xffeded);
@@ -934,7 +1027,13 @@ impl Paint {
             };
             canvas.icon(area, p(19), Hit::Filter(row.kind), color);
         }
+        let show_actions = hover || view.hover.row() == Some(i);
         for (hit, area) in self.actions(card, view, i) {
+            let marked = matches!(hit, Hit::Favorite(_) if row.favorite)
+                || matches!(hit, Hit::Pin(_) if row.pinned);
+            if !show_actions && !marked {
+                continue;
+            }
             let engaged = hover || view.selected == i;
             let mut color = match hit {
                 Hit::Favorite(_) if row.favorite => t.gold,
@@ -1008,7 +1107,7 @@ impl Paint {
             if !self.rows(view).contains(&row) {
                 return;
             }
-            self.actions(self.card(row - view.first), view, row)
+            self.actions(self.card(view, row - view.first), view, row)
                 .into_iter()
                 .find(|item| item.0 == view.hover)
         } else {
@@ -1155,7 +1254,7 @@ impl Paint {
         } else {
             for i in self.rows(view) {
                 let row = &view.rows[i];
-                let card = self.card(i - view.first);
+                let card = self.card(view, i - view.first);
                 let left = card.left + p(12);
                 let right = card.right - p(12);
                 let top = card.top + p(HEADER_TOP);
@@ -1301,8 +1400,26 @@ impl Paint {
                         &row.note
                     };
                     let title = display_preview(row.kind, row.html, title);
-                    SelectObject(dc, self.body.0);
-                    text_wrap(dc, body, &title, t.ink);
+                    if looks_like_code(&title) {
+                        SelectObject(dc, self.mono.0);
+                    } else {
+                        SelectObject(dc, self.body.0);
+                    }
+                    let saved = SaveDC(dc);
+                    IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
+                    if let Some((host, path)) = title.split_once('/') {
+                        if !title.contains('\n') && !title.contains(' ') {
+                            text(dc, body, host, t.blue, DT_LEFT);
+                            let mut rest = body;
+                            rest.top += p(18);
+                            text(dc, rest, &format!("/{path}"), t.muted, DT_LEFT);
+                        } else {
+                            text_wrap(dc, body, &title, t.ink);
+                        }
+                    } else {
+                        text_wrap(dc, body, &title, t.ink);
+                    }
+                    RestoreDC(dc, saved);
                 }
             }
         }
@@ -1946,7 +2063,12 @@ mod tests {
         for dpi in [96, 120, 144, 192] {
             let px = |v| v * dpi / 96;
             let panel = Paint::new(px(440), px(760), dpi).unwrap();
-            assert_eq!(panel.visible(), 5);
+            assert!(panel.visible(&view) >= 4);
+            let mut brief = history();
+            for row in &mut brief.rows {
+                row.label = "短".into();
+            }
+            assert!(panel.visible(&brief) > panel.visible(&view));
             assert!(!panel.edit_font().is_null());
             let edit = panel.edit_rect();
             assert_eq!(panel.hit(&view, edit.left, edit.top), Hit::Search);
@@ -1955,9 +2077,16 @@ mod tests {
             assert_eq!(hit(32, 73), Hit::Filter(Filter::All));
             assert_eq!(hit(102, 73), Hit::AddGroup);
             assert_eq!(hit(223, 73), Hit::Filter(Filter::Files));
-            assert_eq!(hit(50, 130), Hit::Row(3));
-            assert_eq!(hit(50, 219), Hit::Nothing);
-            assert_eq!(hit(50, 620), Hit::Row(7));
+            let first = panel.card(&view, 0);
+            assert_eq!(
+                panel.hit(&view, first.left + 20, (first.top + first.bottom) / 2),
+                Hit::Row(3)
+            );
+            let next = panel.card(&view, 1);
+            assert_eq!(
+                panel.hit(&view, next.left + 20, (next.top + next.bottom) / 2),
+                Hit::Row(4)
+            );
             assert_eq!(hit(410, 738), Hit::Help);
             assert_eq!(hit(440, 32), Hit::Nothing);
         }
@@ -1981,10 +2110,10 @@ mod tests {
         let normal = Paint::new(440, 760, 96).unwrap();
         let compact = Paint::new(440, 760, 120).unwrap();
         let image = compact.sample(&view);
-        assert_eq!(compact.visible(), normal.visible());
+        assert_eq!(compact.visible(&view), normal.visible(&view));
         assert_eq!(compact.edit_rect().left, normal.edit_rect().left);
         assert_eq!(compact.hit(&view, 102, 73), Hit::AddGroup);
-        let first_card_end = (compact.card(0).bottom * 440 * 4) as usize;
+        let first_card_end = (compact.card(&view, 0).bottom * 440 * 4) as usize;
         assert!(image.pixels[..first_card_end] == normal.sample(&view).pixels[..first_card_end]);
 
         // 旧记录的尺寸不能出现在预览旁边。
@@ -1994,6 +2123,7 @@ mod tests {
 
     #[test]
     fn either_edge_scales_controls_but_keeps_body_readable() {
+        let view = history();
         for dpi in [96, 120, 144, 192] {
             let px = |v| v * dpi / 96;
             let narrow = Paint::new(px(304), px(760), dpi).unwrap();
@@ -2007,8 +2137,8 @@ mod tests {
                 assert_eq!(-font.lfHeight, (14 * dpi + 48) / 96);
                 assert_eq!(font.lfQuality, CLEARTYPE_QUALITY);
             }
-            assert!(narrow.visible() > 4);
-            assert!(short.visible() >= 2);
+            assert!(narrow.visible(&view) > 4);
+            assert!(short.visible(&view) >= 2);
         }
     }
 
@@ -2018,7 +2148,7 @@ mod tests {
         let mut view = history();
         view.rows[3].label = "国".repeat(48);
         let image = panel.sample(&view);
-        let card = panel.card(0);
+        let card = panel.card(&view, 0);
         let mut lines = 0;
         let mut previous_has_ink = false;
         for y in card.top + panel.px(BODY_TOP)..card.bottom - panel.px(BODY_BOTTOM) {
@@ -2053,7 +2183,7 @@ mod tests {
             let x = (16..424)
                 .find(|&x| panel.hit(&view, x, 123) == button)
                 .unwrap();
-            let time = panel.time_rect(panel.card(0), &view, 3);
+            let time = panel.time_rect(panel.card(&view, 0), &view, 3);
             assert!(x < time.left, "按钮应位于时间左侧");
             view.hover = button;
             assert_eq!(panel.hit(&view, x, 123), button);
@@ -2083,7 +2213,7 @@ mod tests {
         view.rows[3].favorite = true;
         view.rows[3].pinned = false;
         let idle = panel.sample(&view);
-        let marks = panel.actions(panel.card(0), &view, 3);
+        let marks = panel.actions(panel.card(&view, 0), &view, 3);
         let favorite = marks
             .iter()
             .find(|(hit, _)| matches!(hit, Hit::Favorite(_)))
@@ -2102,12 +2232,12 @@ mod tests {
             panel.hit(&view, (pin.left + pin.right) / 2, 123),
             Hit::Pin(3)
         );
-        assert!(favorite.left > panel.card(0).left + 120);
+        assert!(favorite.left > panel.card(&view, 0).left + 120);
         view.hover = Hit::Row(3);
         let hovered = panel.sample(&view);
         let source = |image: &Bitmap| {
             (111..130)
-                .flat_map(|y| (panel.card(0).left + 36..favorite.left).map(move |x| (x, y)))
+                .flat_map(|y| (panel.card(&view, 0).left + 36..favorite.left).map(move |x| (x, y)))
                 .filter(|&(x, y)| image.pixels[((y * 440 + x) * 4) as usize] < 180)
                 .count()
         };
@@ -2285,7 +2415,7 @@ mod tests {
         view.rows[4].pinned = true;
         let marked = panel.sample(&view);
         assert!(marked.pixels != plain.pixels);
-        let card = panel.card(1);
+        let card = panel.card(&view, 1);
         let pin = panel
             .actions(card, &view, 4)
             .into_iter()
@@ -2341,7 +2471,7 @@ mod tests {
             let panel = Paint::new(width, height, dpi).unwrap();
             let mut view = history();
             let before = panel.sample(&view);
-            let card = panel.card(1);
+            let card = panel.card(&view, 1);
             view.deleting = Some(view.rows[4].id);
             let after = panel.sample(&view);
             assert!(before.pixels != after.pixels);

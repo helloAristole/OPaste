@@ -162,20 +162,20 @@ pub struct Palette {
 }
 
 pub const LIGHT: Palette = Palette {
-    page: 0xf3f5f8,
+    page: 0xf6f7f9,
     sidebar: 0xf7f8fa,
     card: 0xffffff,
-    ink: 0x1c2430,
+    ink: 0x202124,
     icon: 0x5c6b80,
     meta: 0x8b98a8,
-    muted: 0x6d7c90,
-    blue: 0x2f6fed,
+    muted: 0x727d8d,
+    blue: 0x3478f6,
     blue_down: 0x245fd4,
     gold: 0xe39b16,
     line: 0xe6ebf2,
-    wash: 0xeef3ff,
+    wash: 0xeaf1fe,
     hover: 0xf3f5f8,
-    selected: 0xeef3ff,
+    selected: 0xeaf1fe,
     tooltip: 0x1c2430,
     on_tooltip: 0xffffff,
 };
