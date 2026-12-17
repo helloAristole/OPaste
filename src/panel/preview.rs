@@ -443,11 +443,15 @@ fn opening_layout(
     image: (i32, i32),
     work: RECT,
     saved: Option<f64>,
+    min_height: i32,
 ) -> (RECT, (i32, i32), (i32, i32), f64) {
     let max_side = image.0.max(image.1).max(1) as f64;
     let max_scale = 8.0_f64.min(12_000.0 / max_side).max(fit_scale);
+    // 很宽的截图像代码条，按宽度塞进侧栏后会变成一条读不清的细带。至少放大到能看清的高度。
+    let readable = (min_height as f64 / image.1.max(1) as f64).clamp(fit_scale, 2.0);
     let scale = saved
         .unwrap_or(fit_scale)
+        .max(readable)
         .clamp(fit_scale * 0.25, max_scale);
     let shown = (
         ((fit.right - fit.left - 2 * padding).max(1)) as i32,
@@ -600,8 +604,16 @@ impl Preview {
             card.right += panel.left;
             let (fit, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
             let original = (image.width as i32, image.height as i32);
-            let (r, origin, shown, scale) =
-                opening_layout(fit, padding, fit_scale, original, info.rcWork, saved_scale());
+            let min_height = (240 * dpi + 48) / 96;
+            let (r, origin, shown, scale) = opening_layout(
+                fit,
+                padding,
+                fit_scale,
+                original,
+                info.rcWork,
+                saved_scale(),
+                min_height,
+            );
             let width = r.right - r.left;
             let height = r.bottom - r.top;
             let mut surface = paint::Surface::blank(width, height)?;
@@ -887,12 +899,22 @@ mod tests {
             right: 1600,
             bottom: 1000,
         };
-        let (_, _, shown, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, Some(2.0));
+        let (_, _, shown, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, Some(2.0), 0);
         assert!((scale - 2.0).abs() < 0.01);
         assert_eq!(shown, (400, 200));
-        let (_, _, fitted, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, None);
+        let (_, _, fitted, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, None, 0);
         assert!((scale - 0.5).abs() < 0.01);
         assert_eq!(fitted, (108, 48));
+        let wide = RECT {
+            left: 40,
+            top: 200,
+            right: 760,
+            bottom: 248,
+        };
+        let (_, _, shown, scale) =
+            opening_layout(wide, 6, 0.3, (2400, 140), work, None, 240);
+        assert!((scale - 240.0 / 140.0).abs() < 0.01, "{scale}");
+        assert!(shown.1 >= 240);
     }
 
     #[test]
