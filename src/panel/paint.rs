@@ -496,14 +496,7 @@ impl Paint {
         } else {
             p(84) + extra * p(36)
         };
-        // 二级菜单打开时，一级菜单左移，把右侧让给它。
-        let reserve = if view.show_open && !view.more_confirm && !view.hidden_filters.is_empty()
-        {
-            self.submenu_width() - p(2)
-        } else {
-            0
-        };
-        let right = (button.right.min(self.surface.width - p(8)) - reserve).max(p(148));
+        let right = button.right.min(self.surface.width - p(8));
         let left = (right - width).max(p(8));
         let top = button.bottom + p(6);
         Some(rect(left, top, right - left, height))
@@ -546,33 +539,20 @@ impl Paint {
         ))
     }
 
-    fn submenu_width(&self) -> i32 {
-        let p = |n| self.px(n);
-        // 只留两个字加一点边距；窄面板再缩短，避免和一级菜单叠在一起。
-        let room = self.surface.width - p(16) - p(196);
-        p(108).min(room.max(p(72)))
-    }
-
-    /// 二级菜单从「显示」这一行向右展开，行高比一级菜单更紧。
+    /// 二级菜单贴在一级菜单下面，右边缘对齐，避免超出窗口。
     pub(super) fn show_menu(&self, view: &View) -> Option<RECT> {
         if !view.show_open || view.more_confirm || view.hidden_filters.is_empty() {
             return None;
         }
         let menu = self.more_menu(view)?;
-        let (_, row) = self.show_entry(menu, view)?;
         let p = |n| self.px(n);
-        let width = self.submenu_width();
+        let width = p(108).min(menu.right - menu.left);
         let height = p(8) + view.hidden_filters.len() as i32 * p(24);
-        let mut left = menu.right - p(2);
-        if left + width > self.surface.width - p(8) {
-            left = self.surface.width - p(8) - width;
+        let left = menu.right - width;
+        let mut top = menu.bottom - p(4);
+        if top + height > self.surface.height - p(8) {
+            top = (self.surface.height - p(8) - height).max(p(8));
         }
-        let top = row.top;
-        let top = if top + height > self.surface.height - p(8) {
-            (self.surface.height - p(8) - height).max(p(8))
-        } else {
-            top
-        };
         Some(rect(left, top, width, height))
     }
 
@@ -1177,7 +1157,7 @@ impl Paint {
             text(dc, settings, "设置", t.ink, DT_LEFT);
             if let Some((_, row)) = self.show_entry(menu, view) {
                 text(dc, row, "显示", t.ink, DT_LEFT);
-                text(dc, row, "›", t.muted, DT_RIGHT);
+                text(dc, row, "▾", t.muted, DT_RIGHT);
             }
         }
         let Some(submenu) = self.show_menu(view) else {
@@ -1779,8 +1759,9 @@ mod tests {
                     }
                 }
                 if let Some(submenu) = submenu {
-                    assert!(submenu.left >= menu.right - panel.px(4));
-                    assert!(submenu.right > menu.right);
+                    assert!(submenu.top >= menu.bottom - panel.px(8));
+                    assert!(submenu.bottom > menu.bottom);
+                    assert!(submenu.right <= menu.right);
                     assert!(submenu.right - submenu.left <= panel.px(108));
                 }
             }
@@ -1802,7 +1783,8 @@ mod tests {
         view.show_open = true;
         let menu = panel.more_menu(&view).unwrap();
         let submenu = panel.show_menu(&view).unwrap();
-        assert!(submenu.left >= menu.right - 4);
+        assert!(submenu.top >= menu.bottom - 8);
+        assert!(submenu.right == menu.right);
         assert!(submenu.bottom - submenu.top <= 8 + 2 * 24);
         let rows = panel.show_rows(submenu, &view);
         let file = rows[0].1;
