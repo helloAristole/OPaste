@@ -701,6 +701,20 @@ impl Window {
             }
         }
         if let Some(tip) = &self.tip {
+            if msg.message == WM_KEYDOWN {
+                let key = msg.wParam as u16;
+                let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+                if ctrl && key == VK_A {
+                    tip.select_all();
+                    return Ok(Action::Handled);
+                }
+                if ctrl && key == VK_C {
+                    if let Some(text) = tip.selected_text() {
+                        crate::clipboard::write(self.hwnd, &opaste::Clip::Text(text))?;
+                    }
+                    return Ok(Action::Handled);
+                }
+            }
             if msg.message == WM_MOUSEWHEEL && tip.contains_cursor() {
                 unsafe { SendMessageW(tip.hwnd, WM_MOUSEWHEEL, msg.wParam, msg.lParam) };
                 return Ok(Action::Handled);
@@ -1701,6 +1715,9 @@ struct TipText {
     first: Cell<i32>,
     wheel: Cell<i32>,
     grab: Cell<i32>,
+    selecting: Cell<bool>,
+    anchor: Cell<usize>,
+    caret: Cell<usize>,
 }
 
 fn reading_rect(panel: RECT, work: RECT, dpi: i32) -> RECT {
@@ -1764,6 +1781,9 @@ impl TipText {
             first: Cell::new(0),
             wheel: Cell::new(0),
             grab: Cell::new(0),
+            selecting: Cell::new(false),
+            anchor: Cell::new(0),
+            caret: Cell::new(0),
         })
     }
 
@@ -1797,6 +1817,92 @@ impl TipText {
         }
     }
 
+    fn selection(&self) -> (usize, usize) {
+        let (a, b) = (self.anchor.get(), self.caret.get());
+        (a.min(b).min(self.text.len()), a.max(b).min(self.text.len()))
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (lo, hi) = self.selection();
+        if lo == hi {
+            return None;
+        }
+        String::from_utf16(&self.text[lo..hi]).ok()
+    }
+
+    fn select_all(&self, hwnd: HWND) {
+        self.anchor.set(0);
+        self.caret.set(self.text.len());
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+
+    fn text_width(&self, text: &[u16]) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let mut size = SIZE::default();
+        unsafe {
+            SelectObject(self.surface.dc, self.body.0);
+            GetTextExtentPoint32W(self.surface.dc, text.as_ptr(), text.len() as i32, &mut size);
+        }
+        size.cx.max(0)
+    }
+
+    unsafe fn draw_piece(&self, dc: HDC, x: i32, mut area: RECT, text: &[u16], color: u32) {
+        if text.is_empty() {
+            return;
+        }
+        area.left = x;
+        SetTextColor(dc, opaste::colorref(color));
+        DrawTextW(dc, text.as_ptr(), text.len() as i32, &mut area, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+
+    fn offset_at(&self, x: i32, y: i32) -> usize {
+        if self.starts.is_empty() {
+            return 0;
+        }
+        let line = ((y - self.px(54)) / self.px(24) + self.first.get())
+            .clamp(0, self.starts.len() as i32 - 1) as usize;
+        let start = self.starts[line] as usize;
+        let end = self.starts.get(line + 1).map_or(self.text.len(), |n| *n as usize);
+        let mut end = end;
+        if self.text.get(end.saturating_sub(1)) == Some(&10) {
+            end -= 1;
+        }
+        let line_text = &self.text[start..end];
+        if line_text.is_empty() {
+            return start;
+        }
+        let mut fit = 0;
+        unsafe {
+            SelectObject(self.surface.dc, self.body.0);
+            GetTextExtentExPointW(
+                self.surface.dc,
+                line_text.as_ptr(),
+                line_text.len() as i32,
+                (x - self.px(18)).max(0),
+                &mut fit,
+                null_mut(),
+                &mut SIZE::default(),
+            );
+        }
+        let mut fit = (fit as usize).min(line_text.len());
+        if fit > 0 && (0xd800..=0xdbff).contains(&line_text[fit - 1]) && fit < line_text.len() {
+            fit += 1;
+        }
+        start + fit
+    }
+
+    fn place_caret(&self, hwnd: HWND, x: i32, y: i32) {
+        if y < self.px(54) {
+            self.scroll_to(hwnd, self.first.get() - 1);
+        } else if y >= self.surface.height - self.px(40) {
+            self.scroll_to(hwnd, self.first.get() + 1);
+        }
+        self.caret.set(self.offset_at(x, y));
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+
     unsafe fn draw(&self, target: HDC) {
         let dc = self.surface.dc;
         let (w, h) = (self.surface.width, self.surface.height);
@@ -1818,7 +1924,7 @@ impl TipText {
         label("原文预览", 0, p(42), t.blue_down, DT_LEFT);
         label(&format!("{} 字符", self.count), 0, p(42), t.icon, DT_RIGHT);
         fill(RECT { left: p(18), top: h - p(34), right: w - p(18), bottom: h - p(33) }, t.line);
-        label("Esc 收起", h - p(34), h, t.icon, DT_LEFT);
+        label("拖选后 Ctrl+C", h - p(34), h, t.icon, DT_LEFT);
         let first = self.first.get();
         let last = (first + self.visible()).min(self.starts.len() as i32);
         if self.limit() > 0 {
@@ -1827,17 +1933,25 @@ impl TipText {
                 h - p(34), h, t.icon, DT_RIGHT);
         }
         SelectObject(dc, self.body.0);
-        SetTextColor(dc, opaste::colorref(t.ink));
+        let (sel_lo, sel_hi) = self.selection();
         for i in first..last {
             let top = p(54) + (i - first) * p(24);
-            let mut area = RECT { left: p(18), top, right: w - p(24), bottom: top + p(24) };
             let start = self.starts[i as usize] as usize;
             let end = self.starts.get(i as usize + 1).map_or(self.text.len(), |&n| n as usize);
             let line = &self.text[start..end];
             let line = line.strip_suffix(&[10]).unwrap_or(line);
-            if !line.is_empty() {
-                DrawTextW(dc, line.as_ptr(), line.len() as i32, &mut area,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let area = RECT { left: p(18), top, right: w - p(24), bottom: top + p(24) };
+            let mark_lo = sel_lo.max(start).min(start + line.len());
+            let mark_hi = sel_hi.max(start).min(start + line.len());
+            if !line.is_empty() && mark_lo < mark_hi {
+                let before = self.text_width(&line[..mark_lo - start]);
+                let chosen = self.text_width(&line[mark_lo - start..mark_hi - start]);
+                fill(RECT { left: area.left + before, top, right: area.left + before + chosen, bottom: area.bottom }, t.blue);
+                self.draw_piece(dc, area.left, area, &line[..mark_lo - start], t.ink);
+                self.draw_piece(dc, area.left + before, area, &line[mark_lo - start..mark_hi - start], t.on_tooltip);
+                self.draw_piece(dc, area.left + before + chosen, area, &line[mark_hi - start..], t.ink);
+            } else if !line.is_empty() {
+                self.draw_piece(dc, area.left, area, line, t.ink);
             }
         }
         BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
@@ -1910,6 +2024,14 @@ impl TextTip {
         }
     }
 
+    fn select_all(&self) {
+        self._state.select_all(self.hwnd);
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        self._state.selected_text()
+    }
+
     fn contains_cursor(&self) -> bool {
         unsafe {
             let mut cursor = POINT::default();
@@ -1935,19 +2057,36 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             state.scroll_to(hwnd, state.first.get() - delta / 120 * 3);
             0
         }
-        WM_LBUTTONDOWN if state.limit() > 0 => {
+        WM_LBUTTONDOWN => {
             let (x, y) = point_of(lp);
             let thumb = state.thumb();
-            if x >= thumb.left - state.px(6) {
+            if state.limit() > 0 && x >= thumb.left - state.px(6) {
                 if y < thumb.top {
                     state.scroll_to(hwnd, state.first.get() - state.visible());
                 } else if y >= thumb.bottom {
                     state.scroll_to(hwnd, state.first.get() + state.visible());
                 } else {
+                    state.selecting.set(false);
                     state.grab.set(y - thumb.top);
                     SetCapture(hwnd);
                 }
+            } else if y >= state.px(42) && y < state.surface.height - state.px(34) {
+                let offset = state.offset_at(x, y);
+                state.anchor.set(offset);
+                state.caret.set(offset);
+                state.selecting.set(true);
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
             }
+            0
+        }
+        WM_MOUSEMOVE if GetCapture() == hwnd && state.selecting.get() => {
+            let (x, y) = point_of(lp);
+            state.place_caret(hwnd, x, y);
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            state.select_all(hwnd);
             0
         }
         WM_MOUSEMOVE if GetCapture() == hwnd => {
@@ -1959,6 +2098,7 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         WM_LBUTTONUP if GetCapture() == hwnd => {
+            state.selecting.set(false);
             ReleaseCapture();
             0
         }

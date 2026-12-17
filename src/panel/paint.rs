@@ -1977,6 +1977,9 @@ mod tests {
         let last = *tip.starts.last().unwrap() as usize;
         assert!(last > 4000);
         assert_eq!(String::from_utf16(&tip.text[last..]).unwrap(), "最后一行 🐳");
+        tip.anchor.set(0);
+        tip.caret.set(2);
+        assert_eq!(tip.selected_text().as_deref(), Some("长文"));
         for range in tip.starts.windows(2) {
             let line = &tip.text[range[0] as usize..range[1] as usize];
             assert!(String::from_utf16(line).is_ok());
