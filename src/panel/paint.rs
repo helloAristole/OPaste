@@ -2,7 +2,7 @@
 use std::ptr::null_mut;
 
 use opaste::{icon::AppIcon, wide, Bitmap, Filter};
-use windows_sys::Win32::Foundation::{RECT, SIZE};
+use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
@@ -1407,14 +1407,7 @@ impl Paint {
                     }
                     let saved = SaveDC(dc);
                     IntersectClipRect(dc, body.left, body.top, body.right, body.bottom);
-                    if let Some((host, path)) = title.split_once('/') {
-                        if !title.contains('\n') && !title.contains(' ') && link_line(dc, body, host, path, t.blue, t.muted) {
-                        } else {
-                            text_wrap(dc, body, &title, t.ink);
-                        }
-                    } else {
-                        text_wrap(dc, body, &title, t.ink);
-                    }
+                    text_wrap(dc, body, &title, t.ink);
                     RestoreDC(dc, saved);
                 }
             }
@@ -1878,35 +1871,6 @@ fn file_preview(value: &str) -> String {
         }
     }
     lines.join("\n")
-}
-
-unsafe fn link_line(dc: HDC, body: RECT, host: &str, path: &str, host_color: u32, path_color: u32) -> bool {
-    let host_wide = wide(host);
-    let mut size = SIZE::default();
-    if GetTextExtentPoint32W(dc, host_wide.as_ptr(), host_wide.len().saturating_sub(1) as i32, &mut size) == 0 {
-        return false;
-    }
-    let host_width = size.cx.max(0);
-    text(
-        dc,
-        rect(body.left, body.top, host_width, body.bottom - body.top),
-        host,
-        host_color,
-        DT_LEFT,
-    );
-    text(
-        dc,
-        rect(
-            body.left + host_width,
-            body.top,
-            (body.right - body.left - host_width).max(1),
-            body.bottom - body.top,
-        ),
-        &format!("/{path}"),
-        path_color,
-        DT_LEFT,
-    );
-    true
 }
 
 fn preview_text(value: &str, buffer: &mut [u16; 512]) -> usize {
