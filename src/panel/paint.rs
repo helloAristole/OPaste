@@ -484,18 +484,16 @@ impl Paint {
         }
         let p = |n| self.px(n);
         let button = self.more_button();
-        let width = p(196);
-        // 有隐藏项时只加一行「显示」，具体分类放在旁边的二级菜单里。
-        let extra = if view.more_confirm || view.hidden_filters.is_empty() {
-            0
-        } else {
-            1
-        };
-        let height = if view.more_confirm {
-            p(118)
-        } else {
-            p(84) + extra * p(36)
-        };
+        let width = if view.more_confirm { p(196) } else { p(172) };
+        let mut height = p(12) + 2 * p(32);
+        if view.more_confirm {
+            height = p(118);
+        } else if !view.hidden_filters.is_empty() {
+            height += p(32);
+            if view.show_open {
+                height += view.hidden_filters.len() as i32 * p(26);
+            }
+        }
         let right = button.right.min(self.surface.width - p(8));
         let left = (right - width).max(p(8));
         let top = button.bottom + p(6);
@@ -514,9 +512,9 @@ impl Paint {
             let row = |n| {
                 rect(
                     menu.left + p(6),
-                    menu.top + p(6) + n * p(36),
+                    menu.top + p(6) + n * p(32),
                     menu.right - menu.left - p(12),
-                    p(36),
+                    p(32),
                 )
             };
             [(Hit::ClearRecords, row(0)), (Hit::MenuSettings, row(1))]
@@ -532,28 +530,26 @@ impl Paint {
             Hit::ShowHidden,
             rect(
                 menu.left + p(6),
-                menu.top + p(6) + 2 * p(36),
+                menu.top + p(6) + 2 * p(32),
                 menu.right - menu.left - p(12),
-                p(36),
+                p(32),
             ),
         ))
     }
 
-    /// 二级菜单贴在一级菜单下面，右边缘对齐，避免超出窗口。
+    /// 分类在同一张菜单内向下展开，鼠标从标题移到分类时没有空隙。
     pub(super) fn show_menu(&self, view: &View) -> Option<RECT> {
         if !view.show_open || view.more_confirm || view.hidden_filters.is_empty() {
             return None;
         }
         let menu = self.more_menu(view)?;
-        let p = |n| self.px(n);
-        let width = p(112).min(menu.right - menu.left);
-        let height = p(8) + view.hidden_filters.len() as i32 * p(24);
-        let left = menu.right - width;
-        let mut top = menu.bottom - p(4);
-        if top + height > self.surface.height - p(8) {
-            top = (self.surface.height - p(8) - height).max(p(8));
-        }
-        Some(rect(left, top, width, height))
+        let (_, entry) = self.show_entry(menu, view)?;
+        Some(RECT {
+            left: entry.left,
+            top: entry.bottom,
+            right: entry.right,
+            bottom: menu.bottom - self.px(6),
+        })
     }
 
     fn show_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
@@ -565,10 +561,10 @@ impl Paint {
                 (
                     Hit::Restore(*filter),
                     rect(
-                        menu.left + p(4),
-                        menu.top + p(4) + i as i32 * p(24),
-                        menu.right - menu.left - p(8),
-                        p(24),
+                        menu.left,
+                        menu.top + i as i32 * p(26),
+                        menu.right - menu.left,
+                        p(26),
                     ),
                 )
             })
@@ -1151,65 +1147,83 @@ impl Paint {
             let [(_, cancel), (_, clear)] = self.more_rows(menu, true);
             text(dc, cancel, "取消", t.blue, DT_CENTER);
             text(dc, clear, "清空", WHITE, DT_CENTER);
-        } else {
-            let [(_, clear), (_, settings)] = self.more_rows(menu, false);
-            text(dc, clear, "清空当前所有记录", 0xc53943, DT_LEFT);
-            text(dc, settings, "设置", t.ink, DT_LEFT);
-            if let Some((_, row)) = self.show_entry(menu, view) {
-                text(dc, row, "显示", t.ink, DT_LEFT);
-                text(dc, row, "▾", t.muted, DT_RIGHT);
-            }
+            return;
+        }
+        SelectObject(dc, self.small.0);
+        let label = |mut row: RECT| {
+            row.left += p(32);
+            row.right -= p(8);
+            row
+        };
+        let [(_, clear), (_, settings)] = self.more_rows(menu, false);
+        let danger = if t.card == WHITE { 0xc53943 } else { 0xff9098 };
+        text(dc, label(clear), "清空当前所有记录", danger, DT_LEFT);
+        text(dc, label(settings), "设置", t.ink, DT_LEFT);
+        if let Some((_, row)) = self.show_entry(menu, view) {
+            let color = if view.show_open { t.blue } else { t.ink };
+            text(dc, label(row), "显示分类", color, DT_LEFT);
+            text(dc, label(row), if view.show_open { "▴" } else { "▾" }, color, DT_RIGHT);
         }
         let Some(submenu) = self.show_menu(view) else {
             return;
         };
-        SelectObject(dc, self.edit.0);
-        for (hit, row) in self.show_rows(submenu, view) {
+        for (hit, mut row) in self.show_rows(submenu, view) {
             let Hit::Restore(filter) = hit else { continue };
-            let label = rect(
-                row.left + p(8),
-                row.top,
-                row.right - row.left - p(14),
-                row.bottom - row.top,
-            );
-            text(dc, label, &Self::filter_name(view, filter), t.on_tooltip, DT_LEFT);
+            row.left += p(22);
+            row.right -= p(12);
+            let mut name = label(row);
+            name.right -= p(10);
+            text(dc, name, &Self::filter_name(view, filter), t.ink, DT_LEFT);
+            if view.hover == hit {
+                text(dc, row, "+", t.blue, DT_RIGHT);
+            }
         }
     }
 
-    fn paint_menu_chrome(&self, canvas: &mut Canvas<'_>, view: &View, menu: RECT, primary: bool) {
+    fn paint_menu_chrome(&self, canvas: &mut Canvas<'_>, view: &View, menu: RECT) {
         let p = |n| self.px(n);
         let t = tone();
-        let radius = if primary { p(14) } else { p(8) };
-        if primary {
-            canvas.round(menu, radius, t.line);
-            canvas.round(inset(menu, p(1)), radius - 1, t.card);
-        } else {
-            // 卡片正文也是深色字。二级菜单用深底浅字，避免贴在一起分不出来。
-            canvas.round(menu, radius, t.tooltip);
-        }
-        let rows: Vec<(Hit, RECT)> = if primary {
-            self.more_rows(menu, view.more_confirm)
-                .into_iter()
-                .chain(self.show_entry(menu, view))
-                .collect()
-        } else {
-            self.show_rows(menu, view)
-        };
-        for (hit, row) in rows {
-            let hovered = view.hover == hit || (hit == Hit::ShowHidden && view.show_open);
-            let color = match (hit, hovered, primary) {
-                (Hit::ConfirmClear, true, _) => 0xb42b39,
-                (Hit::ConfirmClear, false, _) => 0xcd3946,
-                (Hit::CancelClear, true, _) => 0xe1ecff,
-                (Hit::CancelClear, false, _) => 0xedf1f7,
-                (_, true, false) => t.blue,
-                (_, true, true) => t.hover,
-                (_, false, false) => t.tooltip,
+        canvas.menu_shadow(menu, p(11), p(12));
+        canvas.round(menu, p(11), t.line);
+        canvas.round(inset(menu, p(1)), p(10), t.card);
+        let rows = self.more_rows(menu, view.more_confirm);
+        for (hit, row) in rows.into_iter().chain(self.show_entry(menu, view)) {
+            let color = match (hit, view.hover == hit) {
+                (Hit::ConfirmClear, true) => 0xb42b39,
+                (Hit::ConfirmClear, false) => 0xcd3946,
+                (Hit::CancelClear, true) => t.wash,
+                (Hit::CancelClear, false) => t.hover,
+                (Hit::ShowHidden, _) if view.show_open => t.wash,
+                (_, true) => t.hover,
                 _ => t.card,
             };
             if color != t.card {
-                canvas.round(row, if primary { p(8) } else { p(5) }, color);
+                canvas.round(row, p(6), color);
             }
+            if view.more_confirm {
+                continue;
+            }
+            let ink = match hit {
+                Hit::ClearRecords if t.card == WHITE => 0xc53943,
+                Hit::ClearRecords => 0xff9098,
+                Hit::ShowHidden if view.show_open => t.blue,
+                _ => t.icon,
+            };
+            let icon = rect(row.left + p(8), row.top, p(16), row.bottom - row.top);
+            canvas.icon(icon, p(16), hit, ink);
+        }
+        let Some(submenu) = self.show_menu(view) else { return };
+        let guide = rect(submenu.left + p(16), submenu.top + p(3), p(1),
+            submenu.bottom - submenu.top - p(6));
+        canvas.round(guide, 0, t.line);
+        for (hit, mut row) in self.show_rows(submenu, view) {
+            let Hit::Restore(filter) = hit else { continue };
+            row.left += p(22);
+            if view.hover == hit {
+                canvas.round(row, p(6), t.wash);
+            }
+            let icon = rect(row.left + p(8), row.top, p(16), row.bottom - row.top);
+            canvas.icon(icon, p(15), Self::glyph(view, Hit::Filter(filter)), t.blue);
         }
     }
 
@@ -1241,10 +1255,7 @@ impl Paint {
                     width: s.width,
                     pixels,
                 };
-                self.paint_menu_chrome(&mut canvas, view, menu, true);
-                if let Some(submenu) = self.show_menu(view) {
-                    self.paint_menu_chrome(&mut canvas, view, submenu, false);
-                }
+                self.paint_menu_chrome(&mut canvas, view, menu);
             }
             unsafe { self.paint_more_text(s.dc, view, menu) };
         } else {
@@ -1771,17 +1782,17 @@ mod tests {
                     }
                 }
                 if let Some(submenu) = submenu {
-                    assert!(submenu.top >= menu.bottom - panel.px(8));
-                    assert!(submenu.bottom > menu.bottom);
-                    assert!(submenu.right <= menu.right);
-                    assert!(submenu.right - submenu.left <= panel.px(112));
+                    let (_, entry) = panel.show_entry(menu, &view).unwrap();
+                    assert_eq!(submenu.top, entry.bottom);
+                    assert_eq!(submenu.right, entry.right);
+                    assert!(submenu.bottom < menu.bottom);
                 }
             }
         }
     }
 
     #[test]
-    fn hidden_filters_open_from_a_side_menu() {
+    fn hidden_filters_expand_inside_the_menu() {
         let panel = Paint::new(440, 760, 96).unwrap();
         let mut view = history();
         view.more_open = true;
@@ -1793,11 +1804,11 @@ mod tests {
         assert_eq!(panel.hit(&view, x, y), Hit::ShowHidden);
         assert!(menu.bottom <= entry.bottom + 16);
         view.show_open = true;
-        let menu = panel.more_menu(&view).unwrap();
+        assert_eq!(panel.more_menu(&view).unwrap().bottom, menu.bottom + 2 * 26);
         let submenu = panel.show_menu(&view).unwrap();
-        assert!(submenu.top >= menu.bottom - 8);
-        assert!(submenu.right == menu.right);
-        assert!(submenu.bottom - submenu.top <= 8 + 2 * 24);
+        assert_eq!(submenu.top, entry.bottom);
+        assert_eq!(submenu.left, entry.left);
+        assert_eq!(submenu.bottom - submenu.top, 2 * 26);
         let rows = panel.show_rows(submenu, &view);
         let file = rows[0].1;
         assert_eq!(
@@ -1808,21 +1819,14 @@ mod tests {
             ),
             Hit::Restore(Filter::Files)
         );
+        view.hover = Hit::Restore(Filter::Files);
         let image = panel.sample(&view);
-        let light = (file.top..file.bottom)
-            .flat_map(|y| (file.left..file.right).map(move |x| (x, y)))
-            .filter(|&(x, y)| {
-                let pixel = &image.pixels[((y * 440 + x) * 4) as usize..][..3];
-                pixel.iter().all(|channel| *channel > 200)
-            })
-            .count();
-        assert!(light > 12, "二级菜单要用浅色字，才能和正文分开");
-        let ground = &image.pixels
-            [(((submenu.top + 3) * 440 + submenu.left + 20) * 4) as usize..][..3];
-        assert!(
-            ground.iter().all(|channel| *channel < 80),
-            "二级菜单底色要深，避免和白卡片融在一起"
-        );
+        let background = |row: RECT| {
+            let index = (((row.top + 4) * 440 + row.right - 30) * 4) as usize;
+            &image.pixels[index..index + 3]
+        };
+        assert_eq!(background(file), &tone().wash.to_le_bytes()[..3]);
+        assert_eq!(background(rows[1].1), &tone().card.to_le_bytes()[..3]);
     }
 
     #[test]

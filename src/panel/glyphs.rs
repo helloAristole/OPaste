@@ -15,6 +15,24 @@ fn blend(pixel: &mut u32, color: u32, coverage: f32) {
 }
 
 impl Canvas<'_> {
+    /// 只混合菜单外侧的一圈像素，阴影向下略微偏移。
+    pub fn menu_shadow(&mut self, r: RECT, radius: i32, blur: i32) {
+        let height = self.pixels.len() as i32 / self.width;
+        let offset = blur / 3;
+        for y in (r.top - blur).max(0)..(r.bottom + blur + offset).min(height) {
+            let dy = (r.top + radius + offset - y).max(y - r.bottom + radius - offset).max(0);
+            for x in (r.left - blur).max(0)..(r.right + blur).min(self.width) {
+                let dx = (r.left + radius - x).max(x - r.right + radius).max(0);
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let distance = ((dx * dx + dy * dy) as f32).sqrt() - radius as f32;
+                let fade = (1.0 - distance / blur as f32).clamp(0.0, 1.0);
+                blend(&mut self.pixels[(y * self.width + x) as usize], 0x102040, 0.16 * fade * fade);
+            }
+        }
+    }
+
     pub fn round(&mut self, r: RECT, radius: i32, color: u32) {
         let radius = radius
             .min((r.right - r.left) / 2)
@@ -262,7 +280,19 @@ impl Canvas<'_> {
                 line!(&[(8, 8), (21, 8), (21, 21), (8, 21), (8, 8)]);
                 line!(&[(4, 16), (3, 16), (3, 3), (16, 3), (16, 4)]);
             }
-            Hit::Delete(_) => {
+            Hit::MenuSettings => {
+                for (x, y) in [(8, 7), (16, 17)] {
+                    line!(&[(3, y), (x - 3, y)]);
+                    line!(&[(x + 3, y), (21, y)]);
+                    self.ring(left + x as f32 * scale, top + y as f32 * scale, 3.0 * scale, scale, color);
+                }
+            }
+            Hit::ShowHidden => {
+                line!(&[(2, 12), (6, 7), (10, 5), (14, 5), (18, 7), (22, 12),
+                    (18, 17), (14, 19), (10, 19), (6, 17), (2, 12)]);
+                self.ring(left + 12.0 * scale, top + 12.0 * scale, 3.0 * scale, scale, color);
+            }
+            Hit::ClearRecords | Hit::Delete(_) => {
                 line!(&[(3, 6), (21, 6)]);
                 line!(&[(9, 6), (9, 3), (15, 3), (15, 6)]);
                 line!(&[(5, 6), (6, 21), (18, 21), (19, 6)]);
