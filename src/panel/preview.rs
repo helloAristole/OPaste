@@ -420,10 +420,6 @@ pub(super) fn load_scale(dir: &std::path::Path) {
     SCALE_FILE.with(|file| *file.borrow_mut() = Some(path));
 }
 
-fn saved_scale() -> Option<f64> {
-    SAVED_SCALE.get()
-}
-
 fn store_scale(scale: f64) {
     if !(0.05..=8.0).contains(&scale) {
         return;
@@ -436,44 +432,6 @@ fn store_scale(scale: f64) {
     });
 }
 
-fn opening_layout(
-    fit: RECT,
-    padding: i32,
-    fit_scale: f64,
-    image: (i32, i32),
-    work: RECT,
-    saved: Option<f64>,
-    min_height: i32,
-) -> (RECT, (i32, i32), (i32, i32), f64) {
-    let max_side = image.0.max(image.1).max(1) as f64;
-    let max_scale = 8.0_f64.min(12_000.0 / max_side).max(fit_scale);
-    // 很宽的截图像代码条，按宽度塞进侧栏后会变成一条读不清的细带。至少放大到能看清的高度。
-    let readable = (min_height as f64 / image.1.max(1) as f64).clamp(fit_scale, 2.0);
-    let scale = saved
-        .unwrap_or(fit_scale)
-        .max(readable)
-        .clamp(fit_scale * 0.25, max_scale);
-    let shown = (
-        ((fit.right - fit.left - 2 * padding).max(1)) as i32,
-        ((fit.bottom - fit.top - 2 * padding).max(1)) as i32,
-    );
-    if (scale - fit_scale).abs() < 0.02 {
-        return (fit, (padding, padding), shown, fit_scale);
-    }
-    let center = POINT {
-        x: (fit.left + fit.right) / 2,
-        y: (fit.top + fit.bottom) / 2,
-    };
-    let laid = zoom_layout(
-        scale,
-        image,
-        (image.0 as f64 / 2.0, image.1 as f64 / 2.0),
-        center,
-        work,
-        padding,
-    );
-    (laid.window, laid.origin, laid.shown, scale)
-}
 
 fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -> (RECT, i32, f64) {
     let px = |n| (n * dpi + 48) / 96;
@@ -494,10 +452,11 @@ fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -
     } else {
         space.right = cursor.x - gap;
     }
-    let max_width = (space.right - space.left - 2 * padding).clamp(1, px(760));
-    let max_height = (work.bottom - work.top - 2 * (gap + padding)).clamp(1, px(900));
-    let scale = (max_width as f64 / image.width as f64)
-        .min(max_height as f64 / image.height as f64)
+    // 原图多大就显示多大。只有整张图超出工作区时，才缩小到刚好放得下。
+    let max_width = (work.right - work.left - 2 * padding).max(1);
+    let max_height = (work.bottom - work.top - 2 * padding).max(1);
+    let scale = (max_width as f64 / image.width.max(1) as f64)
+        .min(max_height as f64 / image.height.max(1) as f64)
         .min(1.0);
     let width = ((image.width as f64 * scale).round() as i32).max(1) + 2 * padding;
     let height = ((image.height as f64 * scale).round() as i32).max(1) + 2 * padding;
@@ -602,18 +561,14 @@ impl Preview {
             let dpi = GetDpiForWindow(owner).max(96) as i32;
             card.left += panel.left;
             card.right += panel.left;
-            let (fit, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
+            let (r, padding, scale) = placement(panel, info.rcWork, cursor, &image, dpi);
             let original = (image.width as i32, image.height as i32);
-            let min_height = (240 * dpi + 48) / 96;
-            let (r, origin, shown, scale) = opening_layout(
-                fit,
-                padding,
-                fit_scale,
-                original,
-                info.rcWork,
-                saved_scale(),
-                min_height,
+            let shown = (
+                (r.right - r.left - 2 * padding).max(1),
+                (r.bottom - r.top - 2 * padding).max(1),
             );
+            let origin = (padding, padding);
+            let fit_scale = scale;
             let width = r.right - r.left;
             let height = r.bottom - r.top;
             let mut surface = paint::Surface::blank(width, height)?;
@@ -767,6 +722,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 x: lp as i16 as i32,
                 y: (lp >> 16) as i16 as i32,
             };
+            // 预览盖住历史列表时，滚轮仍滚动列表。指针在预览本身上才缩放。
+            let owner = GetWindow(hwnd, GW_OWNER);
+            let mut panel = RECT::default();
+            if !owner.is_null()
+                && GetWindowRect(owner, &mut panel) != 0
+                && screen.x >= panel.left
+                && screen.x < panel.right
+                && screen.y >= panel.top
+                && screen.y < panel.bottom
+            {
+                PostMessageW(owner, WM_MOUSEWHEEL, wp, lp);
+                return 0;
+            }
             state.zoom((wp >> 16) as i16, screen);
             0
         }
@@ -886,35 +854,42 @@ mod tests {
     }
 
     #[test]
-    fn remembered_scale_reopens_larger_than_the_fitted_preview() {
-        let fit = RECT {
-            left: 100,
-            top: 100,
-            right: 220,
-            bottom: 160,
-        };
+    fn preview_opens_at_the_original_pixel_size() {
         let work = RECT {
             left: 0,
             top: 0,
             right: 1600,
             bottom: 1000,
         };
-        let (_, _, shown, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, Some(2.0), 0);
-        assert!((scale - 2.0).abs() < 0.01);
-        assert_eq!(shown, (400, 200));
-        let (_, _, fitted, scale) = opening_layout(fit, 6, 0.5, (200, 100), work, None, 0);
-        assert!((scale - 0.5).abs() < 0.01);
-        assert_eq!(fitted, (108, 48));
-        let wide = RECT {
-            left: 40,
-            top: 200,
-            right: 760,
-            bottom: 248,
+        let panel = RECT {
+            left: 0,
+            top: 40,
+            right: 420,
+            bottom: 800,
         };
-        let (_, _, shown, scale) =
-            opening_layout(wide, 6, 0.3, (2400, 140), work, None, 240);
-        assert!((scale - 240.0 / 140.0).abs() < 0.01, "{scale}");
-        assert!(shown.1 >= 240);
+        let cursor = POINT { x: 200, y: 400 };
+        let image = Bitmap {
+            width: 400,
+            height: 200,
+            pixels: Vec::new(),
+        };
+        let (r, pad, scale) = placement(panel, work, cursor, &image, 96);
+        assert!((scale - 1.0).abs() < 0.001);
+        assert_eq!(
+            (r.right - r.left - 2 * pad, r.bottom - r.top - 2 * pad),
+            (400, 200)
+        );
+        let big = Bitmap {
+            width: 3200,
+            height: 2000,
+            pixels: Vec::new(),
+        };
+        let (r, pad, scale) = placement(panel, work, cursor, &big, 96);
+        assert!(scale < 1.0);
+        let shown = (r.right - r.left - 2 * pad, r.bottom - r.top - 2 * pad);
+        assert!(shown.0 <= 1600 && shown.1 <= 1000);
+        assert!((shown.0 as f64 / 3200.0 - scale).abs() < 0.02);
+        assert!((shown.0 as f64 / shown.1 as f64 - 1.6).abs() < 0.05);
     }
 
     #[test]

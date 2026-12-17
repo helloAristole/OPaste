@@ -740,9 +740,17 @@ impl Window {
                 x: msg.lParam as i16 as i32,
                 y: (msg.lParam >> 16) as i16 as i32,
             };
-            self.preview
-                .as_ref()
-                .is_some_and(|preview| preview.covers(screen))
+            let mut panel = RECT::default();
+            let on_panel = unsafe { GetWindowRect(self.hwnd, &mut panel) } != 0
+                && screen.x >= panel.left
+                && screen.x < panel.right
+                && screen.y >= panel.top
+                && screen.y < panel.bottom;
+            !on_panel
+                && self
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.covers(screen))
         };
         if matches!(
             msg.message,
