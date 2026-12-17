@@ -212,10 +212,10 @@ impl Drop for Surface {
     }
 }
 
-struct Font(HFONT);
+pub(super) struct Font(pub(super) HFONT);
 
 impl Font {
-    fn new(height: i32, weight: u32) -> Result<Self, String> {
+    pub(super) fn new(height: i32, weight: u32) -> Result<Self, String> {
         let font = unsafe {
             CreateFontW(
                 -height,
@@ -2005,6 +2005,24 @@ unsafe fn text_wrap(dc: HDC, mut r: RECT, value: &str, color: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_window_keeps_the_last_line_and_scrolls_to_it() {
+        let value = "长文本自动换行🐳".repeat(800) + "\r\n最后一行 🐳";
+        let tip = super::super::TipText::new(510, 570, 120, &value).unwrap();
+        let last = *tip.starts.last().unwrap() as usize;
+        assert!(last > 4000);
+        assert_eq!(String::from_utf16(&tip.text[last..]).unwrap(), "最后一行 🐳");
+        for range in tip.starts.windows(2) {
+            let line = &tip.text[range[0] as usize..range[1] as usize];
+            assert!(String::from_utf16(line).is_ok());
+        }
+        let top = tip.thumb();
+        tip.first.set(tip.limit());
+        assert_eq!(tip.first.get() + tip.visible(), tip.starts.len() as i32);
+        assert!(tip.thumb().top > top.top);
+        assert_eq!(tip.thumb().bottom, 570 - 50);
+    }
 
     fn history() -> View {
         let mut view = View {

@@ -495,6 +495,21 @@ impl Window {
             unsafe { TrackMouseEvent(&mut track) };
         }
         self.view.hover = hit;
+        // 从记录移到阅读窗会经过按钮、列表边缘和窗口间隙。
+        // 只有在另一条记录上停稳才替换原文，不因划过这些区域丢失阅读位置。
+        if let Some(tip) = &self.tip {
+            if self.preview_id.take().is_some() {
+                unsafe { KillTimer(self.hwnd, PREVIEW) };
+            }
+            if let Hit::Row(i) = hit {
+                let id = self.view.rows[i].id;
+                if id != tip.id && unsafe { SetTimer(self.hwnd, PREVIEW, 400, None) } != 0 {
+                    self.preview_id = Some(id);
+                }
+            }
+            self.redraw();
+            return;
+        }
         if self.view.more_open && !self.view.more_confirm {
             let next = match hit {
                 Hit::ShowHidden | Hit::Restore(_) => !self.view.hidden_filters.is_empty(),
@@ -557,6 +572,7 @@ impl Window {
         if self.view.hover != Hit::Row(i) || self.view.rows[i].id != id {
             return Ok(());
         }
+        self.tip = None;
         match db.get(id)? {
             opaste::Clip::Image(image) => {
                 let card = FRAME.with_borrow(|frame| {
@@ -567,9 +583,9 @@ impl Window {
                 }
             }
             other => {
-                if let Some(text) = clip_text(&other) {
+                if let Some(text) = clip_text(other) {
                     if text.chars().count() > 80 || text.contains('\n') {
-                        self.tip = Some(TextTip::show(self.hwnd, &text)?);
+                        self.tip = Some(TextTip::show(self.hwnd, id, &text)?);
                     }
                 }
             }
@@ -684,6 +700,15 @@ impl Window {
                 }
             }
         }
+        if let Some(tip) = &self.tip {
+            if msg.message == WM_MOUSEWHEEL && tip.contains_cursor() {
+                unsafe { SendMessageW(tip.hwnd, WM_MOUSEWHEEL, msg.wParam, msg.lParam) };
+                return Ok(Action::Handled);
+            }
+            if msg.message == WM_LBUTTONDOWN {
+                self.dismiss_preview();
+            }
+        }
         let zoom_preview = msg.message == WM_MOUSEWHEEL && {
             let screen = POINT {
                 x: msg.lParam as i16 as i32,
@@ -700,7 +725,7 @@ impl Window {
         {
             let close_preview = msg.message == WM_KEYDOWN
                 && msg.wParam == VK_ESCAPE as usize
-                && self.preview.is_some();
+                && (self.preview.is_some() || self.tip.is_some());
             self.dismiss_preview();
             if close_preview {
                 return Ok(Action::Handled);
@@ -800,12 +825,7 @@ impl Window {
                 self.view.drag_swap = None;
                 return Ok(Action::Handled);
             }
-            MOUSE_LEAVE => {
-                if self.tip.as_ref().is_some_and(|tip| tip.contains_cursor()) {
-                    return Ok(Action::Handled);
-                }
-                self.hover(Hit::Nothing);
-            }
+            MOUSE_LEAVE => self.hover(Hit::Nothing),
             WM_MOUSEWHEEL => {
                 self.wheel += (msg.wParam >> 16) as i16 as i32;
                 let steps = self.wheel / 120;
@@ -1654,9 +1674,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-fn clip_text(clip: &opaste::Clip) -> Option<String> {
+fn clip_text(clip: opaste::Clip) -> Option<String> {
     match clip {
-        opaste::Clip::Text(text) | opaste::Clip::Rich { text, .. } => Some(text.clone()),
+        opaste::Clip::Text(text) | opaste::Clip::Rich { text, .. } => Some(text),
         opaste::Clip::Files(files) => Some(files.join("\n")),
         opaste::Clip::Image(_) => None,
     }
@@ -1665,12 +1685,163 @@ fn clip_text(clip: &opaste::Clip) -> Option<String> {
 /// 长文本停在卡片上时，在面板旁边展开原文。列表本身的高度不变。
 struct TextTip {
     hwnd: HWND,
+    id: i64,
+    // 窗口销毁后再释放窗口过程借用的状态。
+    _state: Box<TipText>,
 }
 
 struct TipText {
+    surface: paint::Surface,
+    body: paint::Font,
+    small: paint::Font,
     text: Vec<u16>,
-    scroll: i32,
-    font: HFONT,
+    starts: Vec<u32>,
+    dpi: i32,
+    count: usize,
+    first: Cell<i32>,
+    wheel: Cell<i32>,
+    grab: Cell<i32>,
+}
+
+fn reading_rect(panel: RECT, work: RECT, dpi: i32) -> RECT {
+    let px = |n| n * dpi / 96;
+    let left = panel.left - work.left - px(10);
+    let right = work.right - panel.right - px(10);
+    let width = px(408).min(left.max(right).max(px(260)));
+    let x = if left >= width || left > right {
+        panel.left - width - px(10)
+    } else {
+        panel.right + px(10)
+    };
+    fit(work, x, panel.top, width, px(456))
+}
+
+impl TipText {
+    fn new(width: i32, height: i32, dpi: i32, value: &str) -> Result<Self, String> {
+        let px = |n| n * dpi / 96;
+        let surface = paint::Surface::blank(width, height)?;
+        let body = paint::Font::new(px(15), FW_NORMAL)?;
+        let small = paint::Font::new(px(13), FW_NORMAL)?;
+        unsafe { SelectObject(surface.dc, body.0) };
+        let text: Vec<u16> = value.replace("\r\n", "\n").replace('\r', "\n")
+            .replace('\t', "    ").encode_utf16().collect();
+        // 只存行首偏移。滚动时仅绘制可见行，不反复排版整篇文本。
+        let mut starts = vec![0];
+        let mut start = 0;
+        while start < text.len() {
+            let part = &text[start..(start + 256).min(text.len())];
+            let end = part.iter().position(|&ch| ch == 10).unwrap_or(part.len());
+            let mut fit = 0;
+            if end > 0 {
+                let ok = unsafe {
+                    GetTextExtentExPointW(surface.dc, part.as_ptr(), end as i32,
+                        (width - px(42)).max(1), &mut fit, null_mut(), &mut SIZE::default())
+                };
+                if ok == 0 {
+                    return Err("无法计算预览行宽".into());
+                }
+            }
+            let mut take = fit as usize;
+            if take == end && end < part.len() {
+                take += 1;
+            }
+            take = take.max(1);
+            if (0xd800..=0xdbff).contains(&part[take - 1]) {
+                if take == 1 {
+                    take += 1;
+                } else {
+                    take -= 1;
+                }
+            }
+            start += take;
+            if start < text.len() {
+                starts.push(start as u32);
+            }
+        }
+        Ok(Self {
+            surface, body, small, text, starts, dpi,
+            count: value.chars().count(),
+            first: Cell::new(0),
+            wheel: Cell::new(0),
+            grab: Cell::new(0),
+        })
+    }
+
+    fn px(&self, n: i32) -> i32 {
+        n * self.dpi / 96
+    }
+
+    fn visible(&self) -> i32 {
+        ((self.surface.height - self.px(90)) / self.px(24)).max(1)
+    }
+
+    fn limit(&self) -> i32 {
+        (self.starts.len() as i32 - self.visible()).max(0)
+    }
+
+    fn thumb(&self) -> RECT {
+        let top = self.px(54);
+        let track = (self.surface.height - self.px(40) - top).max(1);
+        let height = (track * self.visible() / self.starts.len() as i32)
+            .max(self.px(28)).min(track);
+        let y = top + (i64::from(track - height) * i64::from(self.first.get())
+            / i64::from(self.limit().max(1))) as i32;
+        RECT { left: self.surface.width - self.px(10), right: self.surface.width - self.px(5),
+            top: y, bottom: y + height }
+    }
+
+    fn scroll_to(&self, hwnd: HWND, line: i32) {
+        let line = line.clamp(0, self.limit());
+        if self.first.replace(line) != line {
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+        }
+    }
+
+    unsafe fn draw(&self, target: HDC) {
+        let dc = self.surface.dc;
+        let (w, h) = (self.surface.width, self.surface.height);
+        let p = |n| self.px(n);
+        let t = opaste::palette();
+        let fill = |area: RECT, color| {
+            SetDCBrushColor(dc, opaste::colorref(color));
+            FillRect(dc, &area, GetStockObject(DC_BRUSH));
+        };
+        let label = |value: &str, top, bottom, color, align| {
+            let mut area = RECT { left: p(18), top, right: w - p(18), bottom };
+            SetTextColor(dc, opaste::colorref(color));
+            DrawTextW(dc, wide(value).as_ptr(), -1, &mut area,
+                DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | align);
+        };
+        fill(RECT { left: 0, top: 0, right: w, bottom: h }, t.card);
+        fill(RECT { left: 0, top: 0, right: w, bottom: p(42) }, t.wash);
+        SelectObject(dc, self.small.0);
+        label("原文预览", 0, p(42), t.blue_down, DT_LEFT);
+        label(&format!("{} 字符", self.count), 0, p(42), t.icon, DT_RIGHT);
+        fill(RECT { left: p(18), top: h - p(34), right: w - p(18), bottom: h - p(33) }, t.line);
+        label("Esc 收起", h - p(34), h, t.icon, DT_LEFT);
+        let first = self.first.get();
+        let last = (first + self.visible()).min(self.starts.len() as i32);
+        if self.limit() > 0 {
+            fill(self.thumb(), t.meta);
+            label(&format!("{}–{} / {} 行", first + 1, last, self.starts.len()),
+                h - p(34), h, t.icon, DT_RIGHT);
+        }
+        SelectObject(dc, self.body.0);
+        SetTextColor(dc, opaste::colorref(t.ink));
+        for i in first..last {
+            let top = p(54) + (i - first) * p(24);
+            let mut area = RECT { left: p(18), top, right: w - p(24), bottom: top + p(24) };
+            let start = self.starts[i as usize] as usize;
+            let end = self.starts.get(i as usize + 1).map_or(self.text.len(), |&n| n as usize);
+            let line = &self.text[start..end];
+            let line = line.strip_suffix(&[10]).unwrap_or(line);
+            if !line.is_empty() {
+                DrawTextW(dc, line.as_ptr(), line.len() as i32, &mut area,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            }
+        }
+        BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+    }
 }
 
 impl Drop for TextTip {
@@ -1684,7 +1855,7 @@ impl Drop for TextTip {
 }
 
 impl TextTip {
-    fn show(owner: HWND, text: &str) -> Result<Self, String> {
+    fn show(owner: HWND, id: i64, text: &str) -> Result<Self, String> {
         unsafe {
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
@@ -1702,21 +1873,24 @@ impl TextTip {
                 return Err("无法定位文本预览".into());
             }
             let dpi = (GetDpiForWindow(owner) as i32).max(96);
-            let px = |n: i32| n * dpi / 96;
-            let width = px(360);
-            let height = px(420);
-            let left = if panel.left - width - px(8) > 0 {
-                panel.left - width - px(8)
-            } else {
-                panel.right + px(8)
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
             };
+            if GetMonitorInfoW(MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+                return Err("无法定位预览工作区".into());
+            }
+            let r = reading_rect(panel, info.rcWork, dpi);
+            let width = r.right - r.left;
+            let height = r.bottom - r.top;
+            let state = Box::new(TipText::new(width, height, dpi, text)?);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("OPaste.History.Tip"),
                 w!(""),
                 WS_POPUP,
-                left,
-                panel.top,
+                r.left,
+                r.top,
                 width,
                 height,
                 owner,
@@ -1727,37 +1901,12 @@ impl TextTip {
             if hwnd.is_null() {
                 return Err("无法打开文本预览".into());
             }
-            let mut wide_text = wide(text);
-            wide_text.pop();
-            if wide_text.len() > 4000 {
-                wide_text.truncate(4000);
-                wide_text.push('…' as u16);
-            }
-            wide_text.push(0);
-            let font = CreateFontW(
-                -px(15),
-                0,
-                0,
-                0,
-                FW_NORMAL as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                wide("Microsoft YaHei UI").as_ptr(),
-            );
-            let state = Box::new(TipText {
-                text: wide_text,
-                scroll: 0,
-                font,
-            });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*state) as isize);
+            let round = DWMWCP_ROUND;
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&round as *const i32).cast(), size_of::<i32>() as u32);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            Ok(Self { hwnd })
+            Ok(Self { hwnd, id, _state: state })
         }
     }
 
@@ -1776,43 +1925,52 @@ impl TextTip {
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TipText;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TipText;
+    let Some(state) = ptr.as_ref() else { return DefWindowProcW(hwnd, msg, wp, lp) };
     match msg {
-        WM_MOUSEWHEEL if !state.is_null() => {
-            (*state).scroll = ((*state).scroll - (wp >> 16) as i16 as i32 / 2).max(0);
-            InvalidateRect(hwnd, null(), 1);
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_MOUSEWHEEL => {
+            let delta = state.wheel.get() + (wp >> 16) as i16 as i32;
+            state.wheel.set(delta % 120);
+            state.scroll_to(hwnd, state.first.get() - delta / 120 * 3);
+            0
+        }
+        WM_LBUTTONDOWN if state.limit() > 0 => {
+            let (x, y) = point_of(lp);
+            let thumb = state.thumb();
+            if x >= thumb.left - state.px(6) {
+                if y < thumb.top {
+                    state.scroll_to(hwnd, state.first.get() - state.visible());
+                } else if y >= thumb.bottom {
+                    state.scroll_to(hwnd, state.first.get() + state.visible());
+                } else {
+                    state.grab.set(y - thumb.top);
+                    SetCapture(hwnd);
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE if GetCapture() == hwnd => {
+            let thumb = state.thumb();
+            let range = (state.surface.height - state.px(40) - state.px(54)
+                - (thumb.bottom - thumb.top)).max(1);
+            let y = (point_of(lp).1 - state.grab.get() - state.px(54)).clamp(0, range);
+            state.scroll_to(hwnd, (i64::from(y) * i64::from(state.limit()) / i64::from(range)) as i32);
+            0
+        }
+        WM_LBUTTONUP if GetCapture() == hwnd => {
+            ReleaseCapture();
             0
         }
         WM_ERASEBKGND => 1,
-        WM_PAINT if !state.is_null() => {
+        WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
-            let mut client = RECT::default();
-            GetClientRect(hwnd, &mut client);
-            SetDCBrushColor(dc, opaste::colorref(opaste::palette().card));
-            FillRect(dc, &client, GetStockObject(DC_BRUSH));
-            SelectObject(dc, (*state).font);
-            SetBkMode(dc, TRANSPARENT as i32);
-            SetTextColor(dc, opaste::colorref(opaste::palette().ink));
-            client.top -= (*state).scroll;
-            client.left += 12;
-            client.right -= 12;
-            client.bottom += 4000;
-            DrawTextW(
-                dc,
-                (*state).text.as_ptr(),
-                -1,
-                &mut client,
-                DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
-            );
+            state.draw(dc);
             EndPaint(hwnd, &paint);
             0
         }
-        WM_DESTROY if !state.is_null() => {
-            let state = Box::from_raw(state);
-            if !state.font.is_null() {
-                DeleteObject(state.font);
-            }
+        WM_DESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             0
         }
