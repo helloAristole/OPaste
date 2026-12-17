@@ -26,6 +26,9 @@ pub(super) enum Hit {
     ConfirmClear,
     CancelClear,
     MenuSettings,
+    CompactCards,
+    ClearSearch,
+    UndoHide,
     Help,
     Prev,
     Next,
@@ -66,6 +69,14 @@ pub(crate) struct View {
     pub recording: bool,
     pub pinned: bool,
     pub query: String,
+    /// 拖动分类时，指针已经离开图标栏。
+    pub(super) drag_outside: bool,
+    /// 拖动中准备交换的目标。
+    pub(super) drag_swap: Option<Filter>,
+    /// 刚刚隐藏的分类，页脚可以撤销。
+    pub(super) undo_hide: Option<Filter>,
+    /// 可选的较矮卡片。默认关闭。
+    pub compact: bool,
 }
 
 impl View {
@@ -195,6 +206,10 @@ impl Default for View {
             recording: true,
             pinned: false,
             query: String::new(),
+            drag_outside: false,
+            drag_swap: None,
+            undo_hide: None,
+            compact: false,
         }
     }
 }

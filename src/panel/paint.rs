@@ -29,6 +29,19 @@ fn tone() -> opaste::Palette {
 const PAGE_SIZE: usize = 30;
 const CARD_GAP: i32 = 8;
 const CARD_STEP: i32 = 120;
+const COMPACT_STEP: i32 = 92;
+
+thread_local! {
+    static COMPACT_CARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn set_compact_cards(enabled: bool) {
+    COMPACT_CARDS.set(enabled);
+}
+
+pub(super) fn compact_cards() -> bool {
+    COMPACT_CARDS.get()
+}
 const HEADER_TOP: i32 = 5;
 const BODY_TOP: i32 = 31;
 const BODY_BOTTOM: i32 = 6;
@@ -275,8 +288,12 @@ impl Paint {
         let search = rect(search_left, px(16), right - px(74) - search_left, px(32));
         let list = rect(px(16), px(98), width - 2 * px(16), height - px(44) - px(98));
         // 卡片留出两到三行正文，或一张能看清的图片。
-        let count =
-            ((list.bottom - list.top + px(CARD_GAP)) / px(CARD_STEP)).clamp(1, PAGE_SIZE as i32);
+        let step = if COMPACT_CARDS.get() {
+            COMPACT_STEP
+        } else {
+            CARD_STEP
+        };
+        let count = ((list.bottom - list.top + px(CARD_GAP)) / px(step)).clamp(1, PAGE_SIZE as i32);
         Ok(Self {
             surface,
             body: Font::new(px(17).max(min_body), FW_NORMAL)?,
@@ -305,10 +322,31 @@ impl Paint {
         (v * self.dpi + 48) / 96
     }
 
+    pub fn clear_search(&self, view: &View) -> Option<RECT> {
+        if view.query.is_empty() {
+            return None;
+        }
+        let p = |n| self.px(n);
+        Some(rect(
+            self.search.right - p(28),
+            self.search.top + p(4),
+            p(24),
+            p(24),
+        ))
+    }
+
     pub fn edit_rect(&self) -> RECT {
         let mut r = inset(self.search, self.px(5));
         r.left = self.search.left + self.px(36);
         r.right = self.search.right - self.px(8);
+        r
+    }
+
+    pub fn edit_rect_for(&self, view: &View) -> RECT {
+        let mut r = self.edit_rect();
+        if let Some(clear) = self.clear_search(view) {
+            r.right = clear.left - self.px(4);
+        }
         r
     }
 
@@ -390,15 +428,24 @@ impl Paint {
             .copied()
             .filter(|(hit, _)| !matches!(hit, Hit::Filter(_)))
             .collect();
-        items.extend(if view.bar.is_empty() {
-            self.legacy_filters(view)
-        } else {
-            self.ordered_filters(view)
-        });
+        items.extend(self.filter_slots(view).0);
         items
     }
 
-    fn legacy_filters(&self, view: &View) -> Vec<(Hit, RECT)> {
+    /// 放得下的分类留在栏上，其余记为溢出。溢出不是用户隐藏，加宽窗口后会回到栏上。
+    fn filter_slots(&self, view: &View) -> (Vec<(Hit, RECT)>, Vec<Filter>) {
+        if view.bar.is_empty() {
+            self.legacy_filters(view)
+        } else {
+            self.ordered_filters(view)
+        }
+    }
+
+    fn overflow_filters(&self, view: &View) -> Vec<Filter> {
+        self.filter_slots(view).1
+    }
+
+    fn legacy_filters(&self, view: &View) -> (Vec<(Hit, RECT)>, Vec<Filter>) {
         let count = self.group_count(view);
         let tab = |x| rect(self.px(x), self.px(57), self.px(32), self.px(32));
         let mut items = vec![
@@ -423,27 +470,43 @@ impl Paint {
             (Hit::Filter(Filter::Images), tab(x + 86)),
             (Hit::Filter(Filter::Files), tab(x + 121)),
         ]);
-        items
+        let shown = |filter: Filter| items.iter().any(|(hit, _)| *hit == Hit::Filter(filter));
+        let mut overflow = Vec::new();
+        for group in &view.groups {
+            let filter = Filter::Group(group.id);
+            if !shown(filter) {
+                overflow.push(filter);
+            }
+        }
+        for filter in [Filter::Text, Filter::Images, Filter::Files] {
+            if !shown(filter) {
+                overflow.push(filter);
+            }
+        }
+        (items, overflow)
     }
 
-    fn ordered_filters(&self, view: &View) -> Vec<(Hit, RECT)> {
+    fn ordered_filters(&self, view: &View) -> (Vec<(Hit, RECT)>, Vec<Filter>) {
         let tab = |x| rect(self.px(x), self.px(57), self.px(32), self.px(32));
         let mut items = Vec::new();
+        let mut overflow = Vec::new();
         let mut x = 16;
-        let limit = self.surface.width - self.px(16);
+        // 加号始终留一个位置。
+        let limit = self.surface.width - self.px(16 + 35);
         for filter in &view.bar {
             let area = tab(x);
             if area.right > limit {
-                break;
+                overflow.push(*filter);
+                continue;
             }
             items.push((Hit::Filter(*filter), area));
             x += 35;
         }
         let add = tab(x);
-        if add.right <= limit {
+        if add.right <= self.surface.width - self.px(16) {
             items.push((Hit::AddGroup, add));
         }
-        items
+        (items, overflow)
     }
 
     pub(super) fn restore_hover(&self, view: &mut View, x: i32, y: i32) {
@@ -469,6 +532,23 @@ impl Paint {
         ]
     }
 
+    fn undo_rect(&self, view: &View) -> Option<RECT> {
+        if view.undo_hide.is_none() || !view.recording || view.collecting.is_some() {
+            return None;
+        }
+        let p = |n| self.px(n);
+        Some(rect(
+            self.list.right - p(180),
+            self.list.bottom + p(10),
+            p(40),
+            p(22),
+        ))
+    }
+
+    pub(super) fn toolbar_band(&self) -> RECT {
+        rect(0, self.px(52), self.surface.width, self.px(40))
+    }
+
     fn more_button(&self) -> RECT {
         self.buttons
             .iter()
@@ -485,14 +565,17 @@ impl Paint {
         let p = |n| self.px(n);
         let button = self.more_button();
         let width = if view.more_confirm { p(196) } else { p(172) };
-        let mut height = p(12) + 2 * p(32);
+        let mut height = p(12) + 3 * p(32);
         if view.more_confirm {
             height = p(118);
-        } else if !view.hidden_filters.is_empty() {
-            height += p(32);
-            if view.show_open {
-                height += view.hidden_filters.len() as i32 * p(26);
+        } else {
+            if !view.hidden_filters.is_empty() {
+                height += p(32);
+                if view.show_open {
+                    height += view.hidden_filters.len() as i32 * p(26);
+                }
             }
+            height += self.overflow_filters(view).len() as i32 * p(32);
         }
         let right = button.right.min(self.surface.width - p(8));
         let left = (right - width).max(p(8));
@@ -530,7 +613,7 @@ impl Paint {
             Hit::ShowHidden,
             rect(
                 menu.left + p(6),
-                menu.top + p(6) + 2 * p(32),
+                menu.top + p(6) + 3 * p(32),
                 menu.right - menu.left - p(12),
                 p(32),
             ),
@@ -548,8 +631,53 @@ impl Paint {
             left: entry.left,
             top: entry.bottom,
             right: entry.right,
-            bottom: menu.bottom - self.px(6),
+            bottom: entry.bottom + self.px(26) * view.hidden_filters.len() as i32,
         })
+    }
+
+    fn compact_entry(&self, menu: RECT, view: &View) -> Option<(Hit, RECT)> {
+        if view.more_confirm {
+            return None;
+        }
+        let p = |n| self.px(n);
+        Some((
+            Hit::CompactCards,
+            rect(
+                menu.left + p(6),
+                menu.top + p(6) + 2 * p(32),
+                menu.right - menu.left - p(12),
+                p(32),
+            ),
+        ))
+    }
+
+    fn overflow_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
+        if view.more_confirm {
+            return Vec::new();
+        }
+        let p = |n| self.px(n);
+        let mut top = menu.top + p(6) + 3 * p(32);
+        if !view.hidden_filters.is_empty() {
+            top += p(32);
+            if view.show_open {
+                top += view.hidden_filters.len() as i32 * p(26);
+            }
+        }
+        self.overflow_filters(view)
+            .into_iter()
+            .enumerate()
+            .map(|(i, filter)| {
+                (
+                    Hit::Filter(filter),
+                    rect(
+                        menu.left + p(6),
+                        top + i as i32 * p(32),
+                        menu.right - menu.left - p(12),
+                        p(32),
+                    ),
+                )
+            })
+            .collect()
     }
 
     fn show_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
@@ -591,13 +719,25 @@ impl Paint {
                 for (hit, row) in self
                     .more_rows(menu, view.more_confirm)
                     .into_iter()
+                    .chain(self.compact_entry(menu, view))
                     .chain(self.show_entry(menu, view))
+                    .chain(self.overflow_rows(menu, view))
                 {
                     if inside(row) {
                         return hit;
                     }
                 }
                 return Hit::Nothing;
+            }
+        }
+        if let Some(clear) = self.clear_search(view) {
+            if inside(clear) {
+                return Hit::ClearSearch;
+            }
+        }
+        if let Some(undo) = self.undo_rect(view) {
+            if inside(undo) {
+                return Hit::UndoHide;
             }
         }
         if inside(self.search) {
@@ -649,6 +789,30 @@ impl Paint {
             ..self.search
         };
         canvas.icon(lens, p(19), Hit::Search, t.muted);
+        if let Some(clear) = self.clear_search(view) {
+            let fill = if view.hover == Hit::ClearSearch {
+                t.hover
+            } else {
+                t.card
+            };
+            canvas.round(clear, p(8), fill);
+        }
+        if let Some(filter) = view.drag_swap {
+            if let Some((_, area)) = self
+                .toolbar(view)
+                .into_iter()
+                .find(|(hit, _)| *hit == Hit::Filter(filter))
+            {
+                canvas.round(inset(area, p(2)), p(8), t.wash);
+            }
+        }
+        if view.drag_outside {
+            canvas.round(
+                rect(self.list.left, p(92), p(88), p(22)),
+                p(8),
+                t.tooltip,
+            );
+        }
         let divider = 127 + 35 * self.group_count(view) as i32;
         canvas.round(rect(p(divider), p(65), p(1), p(16)), 0, t.line);
         for (hit, area) in self.toolbar(view) {
@@ -822,6 +986,9 @@ impl Paint {
             Hit::Filter(Filter::Files) => "文件",
             Hit::Filter(Filter::Favorites) => "收藏",
             Hit::AddGroup => "新建分组",
+            Hit::ClearSearch => "清空搜索",
+            Hit::UndoHide => "撤销隐藏",
+            Hit::CompactCards => "切换紧凑列表",
             Hit::ShowHidden | Hit::Restore(_) => return,
             Hit::PinWindow if view.pinned => "取消固定面板",
             Hit::PinWindow => "固定面板",
@@ -902,9 +1069,22 @@ impl Paint {
         text(dc, rect(p(51), p(15), p(80), p(33)), "OPaste", t.ink, DT_LEFT);
         SelectObject(dc, self.edit_font());
         if view.query.is_empty() {
-            text(dc, self.edit_rect(), "搜索剪贴板", t.muted, DT_LEFT);
+            text(dc, self.edit_rect_for(view), "搜索剪贴板", t.muted, DT_LEFT);
         } else {
-            text(dc, self.edit_rect(), &view.query, t.ink, DT_LEFT);
+            text(dc, self.edit_rect_for(view), &view.query, t.ink, DT_LEFT);
+        }
+        if let Some(clear) = self.clear_search(view) {
+            text(dc, clear, "×", t.muted, DT_CENTER);
+        }
+        if view.drag_outside {
+            SelectObject(dc, self.small.0);
+            text(
+                dc,
+                rect(self.list.left, p(92), p(88), p(22)),
+                "松开隐藏",
+                t.on_tooltip,
+                DT_CENTER,
+            );
         }
         SelectObject(dc, self.small.0);
         let footer = rect(
@@ -937,6 +1117,9 @@ impl Paint {
                 t.muted,
                 DT_LEFT,
             );
+            if let Some(undo) = self.undo_rect(view) {
+                text(dc, undo, "撤销", t.blue, DT_LEFT);
+            }
         }
         if view.rows.is_empty() {
             let y = (self.list.top + self.list.bottom) / 2 + p(12);
@@ -1092,7 +1275,22 @@ impl Paint {
                     if let Some(thumbnail) =
                         row.thumbnail.as_ref().filter(|image| valid_image(image))
                     {
-                        image(dc, thumbnail, body);
+                        let wide = thumbnail.width * 12 > thumbnail.height * 5 * 5;
+                        let picture = if wide {
+                            rect(body.left, body.top, body.right - body.left, body.bottom - body.top - p(18))
+                        } else {
+                            body
+                        };
+                        image(dc, thumbnail, picture);
+                        if wide {
+                            text(
+                                dc,
+                                rect(body.left, body.bottom - p(18), body.right - body.left, p(18)),
+                                "单击查看原图",
+                                t.muted,
+                                DT_RIGHT,
+                            );
+                        }
                     } else {
                         text(dc, body, "单击查看原图", t.muted, DT_CENTER);
                     }
@@ -1102,8 +1300,9 @@ impl Paint {
                     } else {
                         &row.note
                     };
+                    let title = display_preview(row.kind, row.html, title);
                     SelectObject(dc, self.body.0);
-                    text_wrap(dc, body, title, t.ink);
+                    text_wrap(dc, body, &title, t.ink);
                 }
             }
         }
@@ -1180,10 +1379,21 @@ impl Paint {
         let danger = if t.card == WHITE { 0xc53943 } else { 0xff9098 };
         text(dc, label(clear), "清空当前所有记录", danger, DT_LEFT);
         text(dc, label(settings), "设置", t.ink, DT_LEFT);
-        if let Some((_, row)) = self.show_entry(menu, view) {
-            let color = if view.show_open { t.blue } else { t.ink };
-            text(dc, label(row), "显示分类", color, DT_LEFT);
-            text(dc, label(row), if view.show_open { "▴" } else { "▾" }, color, DT_RIGHT);
+            if let Some((_, row)) = self.compact_entry(menu, view) {
+                let color = if view.compact { t.blue } else { t.ink };
+                text(dc, label(row), "紧凑列表", color, DT_LEFT);
+                if view.compact {
+                    text(dc, label(row), "开", color, DT_RIGHT);
+                }
+            }
+            if let Some((_, row)) = self.show_entry(menu, view) {
+                let color = if view.show_open { t.blue } else { t.ink };
+                text(dc, label(row), "显示分类", color, DT_LEFT);
+                text(dc, label(row), if view.show_open { "▴" } else { "▾" }, color, DT_RIGHT);
+            }
+        for (hit, row) in self.overflow_rows(menu, view) {
+            let Hit::Filter(filter) = hit else { continue };
+            text(dc, label(row), &Self::filter_name(view, filter), t.ink, DT_LEFT);
         }
         let Some(submenu) = self.show_menu(view) else {
             return;
@@ -1208,7 +1418,12 @@ impl Paint {
         canvas.round(menu, p(11), t.line);
         canvas.round(inset(menu, p(1)), p(10), t.card);
         let rows = self.more_rows(menu, view.more_confirm);
-        for (hit, row) in rows.into_iter().chain(self.show_entry(menu, view)) {
+        for (hit, row) in rows
+            .into_iter()
+            .chain(self.compact_entry(menu, view))
+            .chain(self.show_entry(menu, view))
+            .chain(self.overflow_rows(menu, view))
+        {
             let color = match (hit, view.hover == hit) {
                 (Hit::ConfirmClear, true) => 0xb42b39,
                 (Hit::ConfirmClear, false) => 0xcd3946,
@@ -1362,8 +1577,35 @@ pub(super) unsafe fn paint_scaled_image(
 
 unsafe fn image(dc: HDC, bitmap: &Bitmap, bounds: RECT) -> i32 {
     let (w, h) = (bitmap.width as i32, bitmap.height as i32);
-    let scale = ((bounds.right - bounds.left) as f64 / w as f64)
-        .min((bounds.bottom - bounds.top) as f64 / h as f64);
+    let box_w = (bounds.right - bounds.left).max(1);
+    let box_h = (bounds.bottom - bounds.top).max(1);
+    // 宽而矮的图如果整张塞进卡片，会变成一条细线。改成铺满高度，只取左侧能辨认的一段。
+    let fitted_height = h as f64 * box_w as f64 / w as f64;
+    if fitted_height < box_h as f64 * 0.55 && w > h {
+        let src_w = ((h as f64 * box_w as f64 / box_h as f64).round() as i32).clamp(1, w);
+        let previous = SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        StretchDIBits(
+            dc,
+            bounds.left,
+            bounds.top,
+            box_w,
+            box_h,
+            0,
+            0,
+            src_w,
+            h,
+            bitmap.pixels.as_ptr().cast(),
+            &bitmap_info(w, h),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        if previous != 0 {
+            SetStretchBltMode(dc, previous);
+        }
+        return box_w;
+    }
+    let scale = (box_w as f64 / w as f64).min(box_h as f64 / h as f64);
     let width = ((w as f64 * scale).round() as i32).max(1);
     let height = ((h as f64 * scale).round() as i32).max(1);
     let previous = SetStretchBltMode(dc, HALFTONE);
@@ -1403,6 +1645,126 @@ unsafe fn text(dc: HDC, mut r: RECT, value: &str, color: u32, align: u32) {
         &mut r,
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align,
     );
+}
+
+/// 只改列表里看到的字。搜索、复制和粘贴仍使用原始内容。
+fn display_preview(kind: Filter, html: bool, value: &str) -> String {
+    if kind == Filter::Files {
+        return file_preview(value);
+    }
+    if html || looks_like_code(value) {
+        return value.to_string();
+    }
+    if let Some(url) = url_preview(value) {
+        return url;
+    }
+    collapse_separators(value)
+}
+
+fn looks_like_code(value: &str) -> bool {
+    value.contains('{')
+        || value.contains("=>")
+        || value.contains("fn ")
+        || value.contains("def ")
+        || value.contains("function ")
+}
+
+fn url_preview(value: &str) -> Option<String> {
+    let text = value.trim();
+    if text.contains('\n') || !(text.starts_with("http://") || text.starts_with("https://")) {
+        return None;
+    }
+    let rest = text.split_once("://")?.1;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = host.split('@').next_back().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        return None;
+    }
+    let path = if path.is_empty() {
+        String::new()
+    } else if path.chars().count() > 28 {
+        let head: String = path.chars().take(12).collect();
+        let tail: String = path.chars().rev().take(10).collect::<String>().chars().rev().collect();
+        format!("/{head}…{tail}")
+    } else {
+        format!("/{path}")
+    };
+    Some(format!("{host}{path}"))
+}
+
+fn collapse_separators(value: &str) -> String {
+    let mut output = String::new();
+    for line in value.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        let chars: Vec<char> = body.chars().collect();
+        if chars.len() >= 8 && chars.iter().all(|ch| *ch == '=' || *ch == '-' || *ch == '—') {
+            output.push('—');
+            output.push('—');
+            output.push_str(ending);
+            continue;
+        }
+        let mut run = 0;
+        let mut mark = None;
+        for ch in chars {
+            if ch == '=' || ch == '-' {
+                if mark == Some(ch) {
+                    run += 1;
+                } else {
+                    flush_run(&mut output, mark, run);
+                    mark = Some(ch);
+                    run = 1;
+                }
+            } else {
+                flush_run(&mut output, mark, run);
+                mark = None;
+                run = 0;
+                output.push(ch);
+            }
+        }
+        flush_run(&mut output, mark, run);
+        output.push_str(ending);
+    }
+    output
+}
+
+fn flush_run(output: &mut String, mark: Option<char>, run: usize) {
+    let Some(mark) = mark else { return };
+    if run >= 16 {
+        output.push('—');
+        output.push('—');
+    } else {
+        for _ in 0..run {
+            output.push(mark);
+        }
+    }
+}
+
+fn file_preview(value: &str) -> String {
+    let paths: Vec<&str> = value
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if paths.is_empty() {
+        return value.to_string();
+    }
+    let mut lines = Vec::new();
+    for path in paths.iter().take(2) {
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        lines.push(file.to_string());
+    }
+    if paths.len() > 2 {
+        lines.push(format!("还有 {} 个", paths.len() - 2));
+    } else if let Some(path) = paths.first() {
+        if let Some(parent) = path.rsplit_once(['\\', '/']).map(|(dir, _)| dir) {
+            if !parent.is_empty() {
+                lines.push(parent.to_string());
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 fn preview_text(value: &str, buffer: &mut [u16; 512]) -> usize {
@@ -1857,6 +2219,61 @@ mod tests {
         };
         assert_eq!(background(file), &tone().wash.to_le_bytes()[..3]);
         assert_eq!(background(rows[1].1), &tone().card.to_le_bytes()[..3]);
+    }
+
+    #[test]
+    fn preview_shortens_links_files_and_separator_lines_only() {
+        assert_eq!(
+            display_preview(Filter::Text, false, "https://admuse.qq.com/a/index"),
+            "admuse.qq.com/a/index"
+        );
+        let long = format!("https://example.com/{}", "p".repeat(40));
+        let shown = display_preview(Filter::Text, false, &long);
+        assert!(shown.starts_with("example.com/"));
+        assert!(shown.contains('…'));
+        assert_eq!(
+            display_preview(Filter::Text, false, &format!("标题\n{}\n正文", "=".repeat(20))),
+            "标题\n——\n正文"
+        );
+        assert!(display_preview(Filter::Text, false, "fn main() { let x = 1; }").contains("fn "));
+        assert_eq!(
+            display_preview(Filter::Files, false, "D:\\docs\\报告.pdf\nD:\\docs\\附件.docx\nD:\\docs\\图.png"),
+            "报告.pdf\n附件.docx\n还有 1 个"
+        );
+    }
+
+    #[test]
+    fn search_clear_and_overflow_filters_stay_reachable() {
+        let panel = Paint::new(304, 760, 96).unwrap();
+        let mut view = history();
+        view.query = "nvm".into();
+        let clear = panel.clear_search(&view).unwrap();
+        assert_eq!(
+            panel.hit(&view, (clear.left + clear.right) / 2, (clear.top + clear.bottom) / 2),
+            Hit::ClearSearch
+        );
+        assert!(panel.edit_rect_for(&view).right < clear.left);
+        view.bar = (1..=16).map(Filter::Group).collect();
+        view.groups = (1..=16)
+            .map(|id| crate::history::Group {
+                id,
+                name: format!("组{id}"),
+                icon: 0,
+            })
+            .collect();
+        let overflow = panel.overflow_filters(&view);
+        assert!(!overflow.is_empty());
+        assert!(panel
+            .toolbar(&view)
+            .iter()
+            .any(|(hit, _)| *hit == Hit::AddGroup));
+        view.more_open = true;
+        let menu = panel.more_menu(&view).unwrap();
+        let row = panel.overflow_rows(menu, &view)[0].1;
+        assert_eq!(
+            panel.hit(&view, (row.left + row.right) / 2, (row.top + row.bottom) / 2),
+            Hit::Filter(overflow[0])
+        );
     }
 
     #[test]

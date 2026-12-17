@@ -12,7 +12,7 @@ mod view;
 
 use crate::history::History;
 use opaste::{wide, Filter};
-use paint::Paint;
+use paint::{compact_cards, set_compact_cards, Paint};
 pub(crate) use preview::PreviewTarget;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -121,6 +121,7 @@ impl Window {
             return Err("历史面板已打开".into());
         }
         let mut view = Box::new(View::default());
+        view.compact = compact_cards();
         let mut filter = saved_filter();
         view.load(db, "", filter, 0)?;
         if let Filter::Group(id) = filter {
@@ -456,9 +457,14 @@ impl Window {
         let n = unsafe { GetWindowTextW(self.edit, buf.as_mut_ptr(), buf.len() as i32) };
         let query = String::from_utf16_lossy(&buf[..n as usize]);
         if query != self.view.query {
+            let resize = query.is_empty() != self.view.query.is_empty();
             self.dismiss_preview();
             self.view.load(db, &query, self.view.filter, 0)?;
-            self.redraw();
+            if resize {
+                self.layout()?;
+            } else {
+                self.redraw();
+            }
         }
         Ok(())
     }
@@ -735,8 +741,20 @@ impl Window {
                         self.bar_drag = true;
                     }
                     if self.bar_drag {
-                        let _ = filter;
-                        self.hover(self.hit(msg.lParam));
+                        let hit = self.hit(msg.lParam);
+                        let point = point_of(msg.lParam);
+                        let band = FRAME.with_borrow(|frame| {
+                            frame.as_ref().is_some_and(|paint| {
+                                let band = paint.toolbar_band();
+                                point.1 >= band.top && point.1 < band.bottom
+                            })
+                        });
+                        self.view.drag_swap = match hit {
+                            Hit::Filter(target) if target != filter && band => Some(target),
+                            _ => None,
+                        };
+                        self.view.drag_outside = !band;
+                        self.hover(hit);
                         self.redraw();
                         return Ok(Action::Handled);
                     }
@@ -754,10 +772,10 @@ impl Window {
                 };
                 if self.bar_drag {
                     let hit = self.hit(msg.lParam);
-                    let reload = self.view.filter == filter
-                        && !matches!(hit, Hit::Filter(_))
-                        && self.view.bar.len() > 1;
-                    finish_drag(&mut self.view, filter, hit);
+                    let outside = self.view.drag_outside;
+                    let reload = self.view.filter == filter && outside && self.view.bar.len() > 1;
+                    let hidden = finish_drag(&mut self.view, filter, hit, outside);
+                    self.view.undo_hide = hidden.then_some(filter);
                     if reload {
                         let filter = self.view.filter;
                         self.view
@@ -767,6 +785,8 @@ impl Window {
                     self.click(Hit::Filter(filter), db)?;
                 }
                 self.bar_drag = false;
+                self.view.drag_outside = false;
+                self.view.drag_swap = None;
                 return Ok(Action::Handled);
             }
             MOUSE_LEAVE => self.hover(Hit::Nothing),
@@ -822,6 +842,9 @@ impl Window {
                 }
                 if msg.message == WM_LBUTTONDOWN {
                     if let Hit::Filter(filter) = hit {
+                        if self.view.more_open {
+                            return self.click(hit, db);
+                        }
                         let (x, y) = point_of(msg.lParam);
                         self.bar_press = Some((filter, x, y));
                         self.bar_drag = false;
@@ -838,6 +861,8 @@ impl Window {
                                 | Hit::MenuSettings
                                 | Hit::ShowHidden
                                 | Hit::Restore(_)
+                                | Hit::CompactCards
+                                | Hit::Filter(_)
                         )
                     {
                         self.view.more_open = false;
@@ -876,6 +901,19 @@ impl Window {
             self.pending = None;
         }
         let list = msg.hwnd == self.hwnd;
+        if key == VK_ESCAPE && self.bar_press.is_some() {
+            unsafe {
+                if GetCapture() == self.hwnd {
+                    ReleaseCapture();
+                }
+            }
+            self.bar_press = None;
+            self.bar_drag = false;
+            self.view.drag_outside = false;
+            self.view.drag_swap = None;
+            self.redraw();
+            return Ok(Action::Handled);
+        }
         match key {
             VK_ESCAPE if self.view.show_open => {
                 self.view.show_open = false;
@@ -962,6 +1000,9 @@ impl Window {
     }
 
     fn click(&mut self, hit: Hit, db: &mut History) -> Result<Action, String> {
+        if !matches!(hit, Hit::UndoHide) {
+            self.view.undo_hide = None;
+        }
         match hit {
             Hit::Drag => unsafe {
                 let pos = GetMessagePos();
@@ -975,6 +1016,30 @@ impl Window {
             Hit::Search => unsafe {
                 SetFocus(self.edit);
             },
+            Hit::ClearSearch => unsafe {
+                SetWindowTextW(self.edit, w!(""));
+                SetFocus(self.edit);
+                self.search(db)?;
+                return Ok(Action::Handled);
+            },
+            Hit::UndoHide => {
+                if let Some(filter) = self.view.undo_hide.take() {
+                    restore_filter(&mut self.view, filter);
+                    save_toolbar();
+                    if self.view.filter != filter {
+                        self.view
+                            .load(db, &self.view.query.clone(), self.view.filter, 0)?;
+                    }
+                }
+            },
+            Hit::CompactCards => {
+                self.view.compact = !self.view.compact;
+                set_compact_cards(self.view.compact);
+                save_compact(self.view.compact);
+                self.view.more_open = false;
+                self.layout()?;
+                return Ok(Action::Handled);
+            },
             Hit::Row(i) => {
                 unsafe { SetFocus(self.hwnd) };
                 if self.view.rows[i].kind == Filter::Images && self.preview.is_none() {
@@ -984,6 +1049,8 @@ impl Window {
                 }
             }
             Hit::Filter(filter) => {
+                self.view.more_open = false;
+                self.view.show_open = false;
                 self.view.load(db, &self.view.query.clone(), filter, 0)?;
                 save_filter(self.view.filter);
                 unsafe { SetFocus(self.edit) };
@@ -1162,8 +1229,9 @@ fn filter_token(filter: Filter) -> String {
     }
 }
 
-fn finish_drag(view: &mut View, dragged: Filter, hit: Hit) {
-    let hide = !matches!(hit, Hit::Filter(_));
+fn finish_drag(view: &mut View, dragged: Filter, hit: Hit, outside: bool) -> bool {
+    let hide = outside && !matches!(hit, Hit::Filter(_));
+    let mut hidden = false;
     TOOLBAR.with(|toolbar| {
         let mut toolbar = toolbar.borrow_mut();
         if let Hit::Filter(target) = hit {
@@ -1178,6 +1246,7 @@ fn finish_drag(view: &mut View, dragged: Filter, hit: Hit) {
             toolbar.order.retain(|item| *item != dragged);
             if !toolbar.hidden.contains(&dragged) {
                 toolbar.hidden.push(dragged);
+                hidden = true;
             }
             if view.filter == dragged {
                 view.filter = toolbar.order.first().copied().unwrap_or(Filter::All);
@@ -1186,7 +1255,26 @@ fn finish_drag(view: &mut View, dragged: Filter, hit: Hit) {
         view.bar = toolbar.order.clone();
         view.hidden_filters = toolbar.hidden.clone();
     });
-    save_toolbar();
+    if hidden || matches!(hit, Hit::Filter(target) if target != dragged) {
+        save_toolbar();
+    }
+    hidden
+}
+
+fn save_compact(enabled: bool) {
+    let Some(path) = filter_file().map(|path| path.with_file_name("panel-compact.txt")) else {
+        return;
+    };
+    if let Err(error) = std::fs::write(path, if enabled { "1\n" } else { "0\n" }) {
+        eprintln!("保存紧凑列表失败：{error}");
+    }
+}
+
+fn load_compact_file(path: &Path) {
+    let enabled = std::fs::read_to_string(path)
+        .ok()
+        .is_some_and(|text| text.trim() == "1");
+    set_compact_cards(enabled);
 }
 
 fn restore_filter(view: &mut View, filter: Filter) {
@@ -1261,6 +1349,7 @@ pub(crate) fn load_panel_size(dir: &Path) {
     let saved = std::fs::read_to_string(&path);
     SIZE_FILE.replace(Some(path.clone()));
     load_toolbar_file(&path.with_file_name("toolbar.txt"));
+    load_compact_file(&path.with_file_name("panel-compact.txt"));
     let Ok(saved) = saved else { return };
     let mut fields = saved.split_whitespace().map(str::parse::<i32>);
     if let (Some(Ok(width)), Some(Ok(height)), Some(Ok(dpi)), None) =
@@ -1343,7 +1432,7 @@ fn relayout(hwnd: HWND, view: &mut View) -> Result<usize, String> {
         view.reveal(visible);
         let edit = GetDlgItem(hwnd, SEARCH as i32);
         if !edit.is_null() {
-            let bounds = frame.edit_rect();
+            let bounds = frame.edit_rect_for(view);
             SendMessageW(edit, WM_SETFONT, frame.edit_font() as usize, 0);
             MoveWindow(
                 edit,
