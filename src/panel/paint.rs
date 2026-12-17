@@ -496,7 +496,14 @@ impl Paint {
         } else {
             p(84) + extra * p(36)
         };
-        let right = button.right.min(self.surface.width - p(8));
+        // 二级菜单打开时，一级菜单左移，把右侧让给它。
+        let reserve = if view.show_open && !view.more_confirm && !view.hidden_filters.is_empty()
+        {
+            self.submenu_width() - p(2)
+        } else {
+            0
+        };
+        let right = (button.right.min(self.surface.width - p(8)) - reserve).max(p(148));
         let left = (right - width).max(p(8));
         let top = button.bottom + p(6);
         Some(rect(left, top, right - left, height))
@@ -539,7 +546,14 @@ impl Paint {
         ))
     }
 
-    /// 二级菜单贴在一级菜单左侧，避免再往下盖住卡片正文。
+    fn submenu_width(&self) -> i32 {
+        let p = |n| self.px(n);
+        // 只留两个字加一点边距；窄面板再缩短，避免和一级菜单叠在一起。
+        let room = self.surface.width - p(16) - p(196);
+        p(108).min(room.max(p(72)))
+    }
+
+    /// 二级菜单从「显示」这一行向右展开，行高比一级菜单更紧。
     pub(super) fn show_menu(&self, view: &View) -> Option<RECT> {
         if !view.show_open || view.more_confirm || view.hidden_filters.is_empty() {
             return None;
@@ -547,11 +561,13 @@ impl Paint {
         let menu = self.more_menu(view)?;
         let (_, row) = self.show_entry(menu, view)?;
         let p = |n| self.px(n);
-        // 窄面板缩短分类名，保留两级菜单各自的点击区域。
-        let width = p(168).min(menu.left - p(8));
-        let height = p(12) + view.hidden_filters.len() as i32 * p(36);
-        let left = menu.left - width;
-        let top = row.top - p(6);
+        let width = self.submenu_width();
+        let height = p(8) + view.hidden_filters.len() as i32 * p(24);
+        let mut left = menu.right - p(2);
+        if left + width > self.surface.width - p(8) {
+            left = self.surface.width - p(8) - width;
+        }
+        let top = row.top;
         let top = if top + height > self.surface.height - p(8) {
             (self.surface.height - p(8) - height).max(p(8))
         } else {
@@ -569,10 +585,10 @@ impl Paint {
                 (
                     Hit::Restore(*filter),
                     rect(
-                        menu.left + p(6),
-                        menu.top + p(6) + i as i32 * p(36),
-                        menu.right - menu.left - p(12),
-                        p(36),
+                        menu.left + p(4),
+                        menu.top + p(4) + i as i32 * p(24),
+                        menu.right - menu.left - p(8),
+                        p(24),
                     ),
                 )
             })
@@ -1161,23 +1177,26 @@ impl Paint {
             text(dc, settings, "设置", t.ink, DT_LEFT);
             if let Some((_, row)) = self.show_entry(menu, view) {
                 text(dc, row, "显示", t.ink, DT_LEFT);
-                text(dc, row, "‹", t.muted, DT_RIGHT);
+                text(dc, row, "›", t.muted, DT_RIGHT);
             }
         }
         let Some(submenu) = self.show_menu(view) else {
             return;
         };
+        SelectObject(dc, self.small.0);
         for (hit, row) in self.show_rows(submenu, view) {
             let Hit::Restore(filter) = hit else { continue };
-            text(dc, row, &Self::filter_name(view, filter), t.ink, DT_LEFT);
+            let label = rect(row.left + p(6), row.top, row.right - row.left - p(10), row.bottom - row.top);
+            text(dc, label, &Self::filter_name(view, filter), t.ink, DT_LEFT);
         }
     }
 
     fn paint_menu_chrome(&self, canvas: &mut Canvas<'_>, view: &View, menu: RECT, primary: bool) {
         let p = |n| self.px(n);
         let t = tone();
-        canvas.round(menu, p(14), t.line);
-        canvas.round(inset(menu, p(1)), p(13), t.card);
+        let radius = if primary { p(14) } else { p(8) };
+        canvas.round(menu, radius, t.line);
+        canvas.round(inset(menu, p(1)), radius - 1, t.card);
         let rows: Vec<(Hit, RECT)> = if primary {
             self.more_rows(menu, view.more_confirm)
                 .into_iter()
@@ -1197,7 +1216,7 @@ impl Paint {
                 _ => t.card,
             };
             if color != t.card {
-                canvas.round(row, p(8), color);
+                canvas.round(row, if primary { p(8) } else { p(5) }, color);
             }
         }
     }
@@ -1760,7 +1779,9 @@ mod tests {
                     }
                 }
                 if let Some(submenu) = submenu {
-                    assert!(submenu.right <= menu.left);
+                    assert!(submenu.left >= menu.right - panel.px(4));
+                    assert!(submenu.right > menu.right);
+                    assert!(submenu.right - submenu.left <= panel.px(108));
                 }
             }
         }
@@ -1779,8 +1800,10 @@ mod tests {
         assert_eq!(panel.hit(&view, x, y), Hit::ShowHidden);
         assert!(menu.bottom <= entry.bottom + 16);
         view.show_open = true;
+        let menu = panel.more_menu(&view).unwrap();
         let submenu = panel.show_menu(&view).unwrap();
-        assert!(submenu.right <= menu.left + 8);
+        assert!(submenu.left >= menu.right - 4);
+        assert!(submenu.bottom - submenu.top <= 8 + 2 * 24);
         let rows = panel.show_rows(submenu, &view);
         let file = rows[0].1;
         assert_eq!(
