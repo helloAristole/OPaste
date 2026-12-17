@@ -227,7 +227,6 @@ impl App {
         let history = History::open(dir, config.limits)?;
         let writer = Writer::start(History::open(dir, config.limits)?, tray.hwnd)?;
         panel::load_panel_size(dir);
-        panel::load_preview_scale(dir);
         Ok(Self {
             panel: None,
             preferences: None,
@@ -257,6 +256,10 @@ impl App {
     // 仅在有任务时创建计时器。两类任务各自最多一份，快速切换页面不会堆积原图。
     fn start_panel_tasks(&mut self) {
         let Some(panel) = &mut self.panel else { return };
+        // 面板和预览窗口都能接收滚轮，在消息处理结束后统一保存。
+        if let Err(error) = panel.save_preview_layout(&self.history) {
+            self.tray.notify(&format!("保存图片预览位置失败：{error}"));
+        }
         let thumbnails = self
             .thumbnails
             .is_none()

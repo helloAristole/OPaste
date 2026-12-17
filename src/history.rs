@@ -25,6 +25,16 @@ pub struct Group {
     pub icon: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImagePreview {
+    pub scale: f64,
+    pub x: i32,
+    pub y: i32,
+    // 图片超出窗口时，记录相对内边距的偏移，恢复之前看到的区域。
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
 pub struct History {
     db: Connection,
     pub(crate) limits: Limits,
@@ -648,6 +658,35 @@ impl History {
         Ok(())
     }
 
+    pub fn image_preview(&self, id: i64) -> Result<Option<ImagePreview>, String> {
+        let mut stmt = self.db.prepare(
+            "SELECT scale, x, y, offset_x, offset_y FROM image_previews WHERE id=?",
+        ).map_err(error)?;
+        let mut rows = stmt.query([id]).map_err(error)?;
+        let Some(row) = rows.next().map_err(error)? else {
+            return Ok(None);
+        };
+        Ok(Some(ImagePreview {
+            scale: row.get(0).map_err(error)?,
+            x: row.get(1).map_err(error)?,
+            y: row.get(2).map_err(error)?,
+            offset_x: row.get(3).map_err(error)?,
+            offset_y: row.get(4).map_err(error)?,
+        }))
+    }
+
+    pub fn save_image_preview(&self, id: i64, preview: ImagePreview) -> Result<(), String> {
+        // 预览期间记录可能已被自动清理，此时不再写入。
+        self.db.execute(
+            "INSERT INTO image_previews(id, scale, x, y, offset_x, offset_y)
+             SELECT id, ?, ?, ?, ?, ? FROM entries WHERE id=? AND kind='image'
+             ON CONFLICT(id) DO UPDATE SET scale=excluded.scale, x=excluded.x, y=excluded.y,
+                 offset_x=excluded.offset_x, offset_y=excluded.offset_y",
+            params![preview.scale, preview.x, preview.y, preview.offset_x, preview.offset_y, id],
+        ).map_err(error)?;
+        Ok(())
+    }
+
     pub fn get(&self, id: i64) -> Result<Clip, String> {
         let sql = "SELECT kind, body, data FROM entries JOIN contents USING(id)
              WHERE id=? AND octet_length(body) + coalesce(length(data), 0)
@@ -820,6 +859,14 @@ fn migrate_summaries(tx: &Transaction) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS collection_target (
              slot INTEGER PRIMARY KEY CHECK(slot=1),
              group_id INTEGER REFERENCES clip_groups(id) ON DELETE SET NULL
+         );
+         CREATE TABLE IF NOT EXISTS image_previews (
+             id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+             scale REAL NOT NULL CHECK(scale > 0 AND scale <= 8),
+             x INTEGER NOT NULL,
+             y INTEGER NOT NULL,
+             offset_x INTEGER NOT NULL,
+             offset_y INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS thumbnails (
              id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,

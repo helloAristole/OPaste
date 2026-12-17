@@ -2,7 +2,7 @@
 
 Windows 上的剪贴板历史、截图和桌面贴图工具。
 
-下载后直接双击 [opaste.exe](https://github.com/helloAristole/OPaste/releases/download/v0.6.6/opaste.exe)。之后可在托盘菜单中检查更新。
+下载后直接双击 [opaste.exe](https://github.com/helloAristole/OPaste/releases/download/v0.6.7/opaste.exe)。之后可在托盘菜单中检查更新。
 
 ## 功能
 

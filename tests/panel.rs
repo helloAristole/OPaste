@@ -38,6 +38,43 @@ fn database(test: impl FnOnce(&mut History)) {
 }
 
 #[test]
+fn image_preview_follows_the_record_across_restarts_and_deletion() {
+    use history::ImagePreview;
+    let dir = std::env::temp_dir().join(format!("opaste-preview-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut db = History::open(&dir, Limits::default()).unwrap();
+    let image = |color| Clip::Image(Bitmap {
+        width: 2,
+        height: 2,
+        pixels: [color, 0, 0, 255].repeat(4),
+    });
+    db.save(&image(10)).unwrap();
+    db.save(&image(20)).unwrap();
+    let mut view = View::default();
+    view.load(&db, "", Filter::Images, 0).unwrap();
+    let a = view.rows[1].id;
+    let b = view.rows[0].id;
+    let saved = ImagePreview { scale: 1.5, x: -500, y: 80, offset_x: -120, offset_y: 0 };
+    db.save_image_preview(a, saved).unwrap();
+    assert_eq!(db.image_preview(b).unwrap(), None);
+    let other = ImagePreview { scale: 0.6, x: 50, ..saved };
+    db.save_image_preview(b, other).unwrap();
+    db.save(&image(10)).unwrap();
+    drop(db);
+    let mut db = History::open(&dir, Limits::default()).unwrap();
+    view.load(&db, "", Filter::Images, 0).unwrap();
+    assert_eq!(view.rows[0].id, a);
+    assert_eq!(db.image_preview(a).unwrap(), Some(saved));
+    assert_eq!(db.image_preview(b).unwrap(), Some(other));
+    db.delete(a).unwrap();
+    assert_eq!(db.image_preview(a).unwrap(), None);
+    db.clear().unwrap();
+    assert_eq!(db.image_preview(b).unwrap(), None);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn search_filter_and_paging_use_real_totals() {
     database(|db| {
         for n in 0..60 {

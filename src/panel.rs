@@ -591,7 +591,10 @@ impl Window {
                     frame.as_ref().map(|p| p.card(&self.view, i - self.view.first))
                 });
                 if let Some(card) = card {
-                    self.preview = Some(preview::Preview::show(self.hwnd, id, card, cursor, image)?);
+                    let saved = db.image_preview(id)?;
+                    self.preview = Some(preview::Preview::show(
+                        self.hwnd, id, card, cursor, image, saved,
+                    )?);
                 }
             }
             other => {
@@ -600,6 +603,15 @@ impl Window {
                         self.tip = Some(TextTip::show(self.hwnd, id, &text)?);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_preview_layout(&self, db: &History) -> Result<(), String> {
+        if let Some(preview) = &self.preview {
+            if let Some(layout) = preview.take_layout() {
+                db.save_image_preview(preview.id, layout)?;
             }
         }
         Ok(())
@@ -1441,10 +1453,6 @@ pub(super) fn remember_panel_size(width: i32, height: i32, dpi: i32) {
         return;
     }
     PANEL_SIZE.set(Some((width, height, dpi)));
-}
-
-pub(crate) fn load_preview_scale(dir: &Path) {
-    preview::load_scale(dir);
 }
 
 fn save_panel_size(width: i32, height: i32, dpi: i32) {

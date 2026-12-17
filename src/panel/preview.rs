@@ -1,5 +1,6 @@
 //! 图片预览允许鼠标移入，但不抢走历史面板的键盘焦点。
 use super::*;
+use crate::history::ImagePreview;
 use crate::selection::Selection;
 use opaste::{Bitmap, OcrWord};
 use std::rc::{Rc, Weak};
@@ -28,6 +29,7 @@ struct State {
     status: Cell<&'static str>,
     dragging: Cell<bool>,
     moving: Cell<bool>,
+    layout_changed: Cell<bool>,
     /// 按下时，鼠标相对窗口左上角的偏移。
     grab: Cell<(i32, i32)>,
     card: RECT,
@@ -90,7 +92,10 @@ impl State {
                 x = x.clamp(work.left - width + 48, (work.right - 48).max(work.left));
                 y = y.clamp(work.top, (work.bottom - 48).max(work.top));
             }
-            SetWindowPos(
+            if (x, y) == (window.left, window.top) {
+                return;
+            }
+            if SetWindowPos(
                 self.hwnd,
                 null_mut(),
                 x,
@@ -98,7 +103,10 @@ impl State {
                 width,
                 height,
                 SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            ) == 0 {
+                return;
+            }
+            self.layout_changed.set(true);
             self.hover.set(hover_area(
                 RECT {
                     left: x,
@@ -222,7 +230,6 @@ impl State {
             }
             self.scale.set(scale);
             self.origin.set(laid.origin);
-            store_scale(scale);
             self.area.set(RECT {
                 left: laid.origin.0,
                 top: laid.origin.1,
@@ -250,6 +257,7 @@ impl State {
             {
                 return None;
             }
+            self.layout_changed.set(true);
             RedrawWindow(
                 self.hwnd,
                 null(),
@@ -360,6 +368,8 @@ fn paint_preview(
             bottom: view.1,
         };
         FillRect(surface.dc, &bounds, GetStockObject(WHITE_BRUSH));
+        // 超出窗口的放大图直接裁切绘制，避免为不可见区域分配整张放大位图。
+        let smooth = smooth && shown.0 <= view.0 && shown.1 <= view.1;
         paint::paint_scaled_image(surface.dc, image, origin, shown.0, shown.1, smooth);
         GdiFlush();
     }
@@ -404,34 +414,32 @@ impl Drop for Preview {
     }
 }
 
-thread_local! {
-    static SAVED_SCALE: Cell<Option<f64>> = const { Cell::new(None) };
-    static SCALE_FILE: std::cell::RefCell<Option<std::path::PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn load_scale(dir: &std::path::Path) {
-    let path = dir.join("preview-scale.txt");
-    let saved = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| text.trim().parse::<f64>().ok())
-        .filter(|scale| (0.05..=8.0).contains(scale));
-    SAVED_SCALE.set(saved);
-    SCALE_FILE.with(|file| *file.borrow_mut() = Some(path));
-}
-
-fn store_scale(scale: f64) {
-    if !(0.05..=8.0).contains(&scale) {
-        return;
+fn restored_layout(saved: ImagePreview, image: (i32, i32), work: RECT, padding: i32) -> ZoomLayout {
+    // 先恢复窗口内看到的区域，再恢复窗口位置，避免拖动大图改变裁切位置。
+    let anchor = POINT {
+        x: work.left + padding + saved.offset_x.clamp(-16384, 0),
+        y: work.top + padding + saved.offset_y.clamp(-16384, 0),
+    };
+    let mut layout = zoom_layout(saved.scale, image, (0.0, 0.0), anchor, work, padding);
+    let width = layout.window.right - layout.window.left;
+    let height = layout.window.bottom - layout.window.top;
+    // 保留用户有意拖到屏幕边缘的位置。原屏幕断开时，回到可见工作区。
+    if saved.x >= work.left - width + width.min(48)
+        && saved.x <= work.right - width.min(48)
+        && saved.y >= work.top
+        && saved.y <= work.bottom - height.min(48)
+    {
+        layout.window = RECT {
+            left: saved.x,
+            top: saved.y,
+            right: saved.x + width,
+            bottom: saved.y + height,
+        };
+    } else {
+        layout.window = fit(work, saved.x, saved.y, width, height);
     }
-    SAVED_SCALE.set(Some(scale));
-    SCALE_FILE.with(|file| {
-        if let Some(path) = file.borrow().as_ref() {
-            let _ = std::fs::write(path, format!("{scale}\n"));
-        }
-    });
+    layout
 }
-
 
 fn placement(panel: RECT, work: RECT, cursor: POINT, image: &Bitmap, dpi: i32) -> (RECT, i32, f64) {
     let px = |n| (n * dpi + 48) / 96;
@@ -483,6 +491,26 @@ fn hover_area(mut bounds: RECT, card: RECT) -> RECT {
 }
 
 impl Preview {
+    pub(super) fn take_layout(&self) -> Option<ImagePreview> {
+        let state = &self.state;
+        if state.moving.get() || !state.layout_changed.get() {
+            return None;
+        }
+        let mut window = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut window) } == 0 {
+            return None;
+        }
+        state.layout_changed.set(false);
+        let (x, y) = state.origin.get();
+        Some(ImagePreview {
+            scale: state.scale.get(),
+            x: window.left,
+            y: window.top,
+            offset_x: x - state.padding,
+            offset_y: y - state.padding,
+        })
+    }
+
     pub(super) fn request(&mut self) -> Option<(PreviewTarget, Arc<Bitmap>)> {
         // 每次打开预览只提交一次，识别失败或无文字时也不自动重试。
         let image = self.pending_ocr.take()?;
@@ -543,6 +571,7 @@ impl Preview {
         mut card: RECT,
         cursor: POINT,
         image: Bitmap,
+        saved: Option<ImagePreview>,
     ) -> Result<Self, String> {
         unsafe {
             let mut info = MONITORINFO {
@@ -561,14 +590,23 @@ impl Preview {
             let dpi = GetDpiForWindow(owner).max(96) as i32;
             card.left += panel.left;
             card.right += panel.left;
-            let (r, padding, scale) = placement(panel, info.rcWork, cursor, &image, dpi);
+            let (initial, padding, fit_scale) = placement(panel, info.rcWork, cursor, &image, dpi);
             let original = (image.width as i32, image.height as i32);
-            let shown = (
-                (r.right - r.left - 2 * padding).max(1),
-                (r.bottom - r.top - 2 * padding).max(1),
-            );
-            let origin = (padding, padding);
-            let fit_scale = scale;
+            let mut scale = fit_scale;
+            let mut r = initial;
+            let mut origin = (padding, padding);
+            let mut shown = (r.right - r.left - 2 * padding, r.bottom - r.top - 2 * padding);
+            if let Some(saved) = saved {
+                let point = POINT { x: saved.x, y: saved.y };
+                let mut monitor = info;
+                if GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0 {
+                    let layout = restored_layout(saved, original, monitor.rcWork, padding);
+                    r = layout.window;
+                    origin = layout.origin;
+                    shown = layout.shown;
+                    scale = saved.scale;
+                }
+            }
             let width = r.right - r.left;
             let height = r.bottom - r.top;
             let mut surface = paint::Surface::blank(width, height)?;
@@ -578,7 +616,7 @@ impl Preview {
                 origin,
                 shown,
                 (width, height),
-                scale > fit_scale + 0.02,
+                scale > 1.0,
             );
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
@@ -627,6 +665,7 @@ impl Preview {
                 status: Cell::new("正在本机识别文字…"),
                 dragging: Cell::new(false),
                 moving: Cell::new(false),
+                layout_changed: Cell::new(false),
                 grab: Cell::new((0, 0)),
                 card,
                 hover: Cell::new(hover_area(r, card)),
@@ -798,6 +837,7 @@ mod tests {
             status: Cell::new("正在本机识别文字…"),
             dragging: Cell::new(false),
             moving: Cell::new(false),
+            layout_changed: Cell::new(false),
             grab: Cell::new((0, 0)),
             card: RECT::default(),
             hover: Cell::new(RECT::default()),
@@ -851,6 +891,30 @@ mod tests {
         drop(state);
         assert!(target.closed());
         target.complete(Ok(vec![word(0, "过期")]));
+    }
+
+    #[test]
+    fn restore_keeps_zoom_position_and_visible_region() {
+        let work = RECT { left: -1600, top: 0, right: 0, bottom: 1000 };
+        let saved = ImagePreview {
+            scale: 1.5,
+            x: -1300,
+            y: 80,
+            offset_x: 0,
+            offset_y: 0,
+        };
+        let small = restored_layout(saved, (400, 200), work, 6);
+        assert_eq!(small.shown, (600, 300));
+        assert_eq!((small.window.left, small.window.top), (-1300, 80));
+        assert_eq!(small.origin, (6, 6));
+        let cropped = ImagePreview { offset_x: -600, offset_y: -125, ..saved };
+        let large = restored_layout(cropped, (1800, 900), work, 6);
+        assert_eq!(large.shown, (2700, 1350));
+        assert_eq!(large.origin, (-594, -119));
+        assert_eq!((large.window.left, large.window.top), (-1300, 80));
+        let moved = restored_layout(saved, (400, 200), RECT { left: 0, right: 1200, ..work }, 6);
+        assert_eq!(moved.window.left, 0);
+        assert_eq!(moved.shown, small.shown);
     }
 
     #[test]
