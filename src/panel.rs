@@ -242,7 +242,10 @@ impl Window {
             ShowWindow(self.hwnd, SW_SHOW);
             SetForegroundWindow(self.hwnd);
             SetFocus(self.edit);
-            SendMessageW(self.edit, EM_SETSEL, 0, -1);
+            // 空搜索框不要整段选中，否则提示文字会铺上一块选区底色。
+            if GetWindowTextLengthW(self.edit) > 0 {
+                SendMessageW(self.edit, EM_SETSEL, 0, -1);
+            }
         }
     }
 
@@ -894,7 +897,9 @@ impl Window {
             VK_ESCAPE => return Ok(Action::Close),
             VK_F if ctrl => unsafe {
                 SetFocus(self.edit);
-                SendMessageW(self.edit, EM_SETSEL, 0, -1);
+                if GetWindowTextLengthW(self.edit) > 0 {
+                    SendMessageW(self.edit, EM_SETSEL, 0, -1);
+                }
             },
             VK_TAB => unsafe {
                 SetFocus(if msg.hwnd == self.edit {
@@ -1414,6 +1419,14 @@ pub(super) fn dismisses(msg: u32, wp: WPARAM, pinned: bool) -> bool {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            let palette = opaste::palette();
+            SetTextColor(dc, opaste::colorref(palette.ink));
+            SetBkColor(dc, opaste::colorref(palette.card));
+            SetDCBrushColor(dc, opaste::colorref(palette.card));
+            GetStockObject(DC_BRUSH) as LRESULT
+        }
         WM_COMMAND if wp & 0xffff == SEARCH && wp >> 16 == EN_CHANGE as usize => {
             if SetTimer(hwnd, SEARCH, 110, None) == 0 {
                 PostMessageW(hwnd, WM_TIMER, SEARCH, 0);

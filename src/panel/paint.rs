@@ -723,10 +723,11 @@ impl Paint {
         let row = &view.rows[i];
         let card = self.card(i - view.first);
         let hover = view.hover.row() == Some(i);
+        // 键盘选中用浅蓝，鼠标经过用浅灰，两者同时出现时仍能看出回车会粘贴哪一条。
         let (border, background) = if view.selected == i {
             (t.blue, t.wash)
         } else if hover {
-            (t.line, t.card)
+            (t.line, t.hover)
         } else {
             (t.line, t.card)
         };
@@ -770,9 +771,11 @@ impl Paint {
             canvas.icon(area, p(19), Hit::Filter(row.kind), color);
         }
         for (hit, area) in self.actions(card, view, i) {
+            let engaged = hover || view.selected == i;
             let mut color = match hit {
                 Hit::Favorite(_) if row.favorite => t.gold,
                 Hit::Pin(_) if row.pinned => t.blue,
+                _ if engaged => t.icon,
                 _ => t.meta,
             };
             if view.hover == hit {
@@ -780,7 +783,7 @@ impl Paint {
                     color = 0xd64145;
                     canvas.round(area, p(6), 0xffeded);
                 } else {
-                    if color == t.meta {
+                    if color == t.meta || color == t.icon {
                         color = t.blue;
                     }
                     canvas.round(area, p(6), t.hover);
@@ -920,21 +923,20 @@ impl Paint {
                 t.blue,
                 DT_LEFT,
             );
-        } else if view.total > PAGE_SIZE {
+        } else {
             let pages = view.total.div_ceil(PAGE_SIZE);
+            let page = if view.total > PAGE_SIZE {
+                format!("  ·  第 {} / {pages} 页", view.page + 1)
+            } else {
+                String::new()
+            };
             text(
                 dc,
                 footer,
-                &format!(
-                    "共 {} 项   ·   第 {} / {pages} 页",
-                    view.total,
-                    view.page + 1
-                ),
+                &format!("{} · {} 项{page}", Self::scope_name(view.filter), view.total),
                 t.muted,
                 DT_LEFT,
             );
-        } else {
-            text(dc, footer, &format!("共 {} 项", view.total), t.muted, DT_LEFT);
         }
         if view.rows.is_empty() {
             let y = (self.list.top + self.list.bottom) / 2 + p(12);
@@ -1019,11 +1021,12 @@ impl Paint {
                     text(dc, delete, "删除", WHITE, DT_CENTER);
                     continue;
                 }
+                // 普通文本占大多数，类型留给图片、文件和 HTML。
                 let kind = match row.kind {
                     Filter::Images => "图片",
                     Filter::Files => "文件",
                     _ if row.html => "HTML",
-                    _ => "文本",
+                    _ => "",
                 };
                 if let Some(icon) = row.icon.as_ref().filter(|image| valid_image(image)) {
                     image(
@@ -1045,13 +1048,15 @@ impl Paint {
                     );
                 }
                 SelectObject(dc, self.small.0);
-                text(
-                    dc,
-                    rect(left + p(26), top, p(46), p(26)),
-                    kind,
-                    t.meta,
-                    DT_LEFT,
-                );
+                if !kind.is_empty() {
+                    text(
+                        dc,
+                        rect(left + p(26), top, p(46), p(26)),
+                        kind,
+                        t.meta,
+                        DT_LEFT,
+                    );
+                }
                 text(dc, self.time_rect(card, view, i), &row.time, t.meta, DT_RIGHT);
                 if !row.source.is_empty() && row.source != "未知来源" {
                     let marks = self.actions(card, view, i);
@@ -1060,7 +1065,11 @@ impl Paint {
                         .find(|(hit, _)| matches!(hit, Hit::Copy(_)))
                         .map(|(_, area)| *area)
                         .unwrap_or(card);
-                    let start = card.left + p(84);
+                    let start = if kind.is_empty() {
+                        left + p(26)
+                    } else {
+                        card.left + p(84)
+                    };
                     let end = copy.left - p(8);
                     if end > start {
                         let source = row.source.strip_suffix(".exe").unwrap_or(&row.source);
@@ -1097,6 +1106,18 @@ impl Paint {
                     text_wrap(dc, body, title, t.ink);
                 }
             }
+        }
+    }
+
+    fn scope_name(filter: Filter) -> &'static str {
+        match filter {
+            Filter::All => "全部",
+            Filter::Favorites => "收藏",
+            Filter::Text => "文本",
+            Filter::Images => "图片",
+            Filter::Files => "文件",
+            // 分组名只在悬停图标时出现，页脚不把自定义名称画出来。
+            Filter::Group(_) => "分组",
         }
     }
 
@@ -1429,10 +1450,9 @@ unsafe fn text_wrap(dc: HDC, mut r: RECT, value: &str, color: u32) {
     );
     let line = metrics.tmHeight;
     let rows = (height / line).clamp(1, room / line);
-    // 优先保留完整行，再从剩余空间分配行距。
+    // 每张卡片的正文都从同一高度开始，剩余空白留在底部。
     let spare = room - rows * line;
     let gap = (line / 7).min(spare / (rows - 1).max(1));
-    r.top += (spare - gap * (rows - 1)) / 2;
     if rows == 1 || gap == 0 {
         DrawTextW(
             dc,
@@ -1649,6 +1669,16 @@ mod tests {
             previous_has_ink = has_ink;
         }
         assert_eq!(lines, 3);
+        view.rows[3].label = "单行".into();
+        let image = panel.sample(&view);
+        let first = (card.top + panel.px(BODY_TOP)..card.bottom)
+            .find(|&y| {
+                let start = (y * 380 + card.left + panel.px(12)) as usize * 4;
+                let end = (y * 380 + card.right - panel.px(12)) as usize * 4;
+                image.pixels[start..end].chunks_exact(4).any(|p| p[1] < 160)
+            })
+            .unwrap();
+        assert!(first < card.top + panel.px(BODY_TOP) + panel.px(22));
     }
 
     #[test]
@@ -1715,7 +1745,7 @@ mod tests {
         let hovered = panel.sample(&view);
         let source = |image: &Bitmap| {
             (111..130)
-                .flat_map(|y| (150..favorite.left).map(move |x| (x, y)))
+                .flat_map(|y| (panel.card(0).left + 36..favorite.left).map(move |x| (x, y)))
                 .filter(|&(x, y)| image.pixels[((y * 440 + x) * 4) as usize] < 180)
                 .count()
         };
