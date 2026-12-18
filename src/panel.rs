@@ -26,6 +26,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL},
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::*,
         WindowsAndMessaging::*,
@@ -64,6 +65,16 @@ const CLOSE: u32 = WM_APP + 12;
 const SEARCH: usize = 1;
 const PREVIEW: usize = 2;
 const HIDE_PREVIEW: usize = 3;
+const TIP_ACTION: u32 = WM_APP + 20;
+const TIP_COPY_ALL: usize = 1;
+const TIP_COPY_SELECTION: usize = 2;
+const TIP_PASTE: usize = 3;
+const TIP_EDIT: usize = 4;
+const TIP_CANCEL: usize = 5;
+const TIP_SAVE: usize = 6;
+const TIP_SAVE_AS: usize = 7;
+const TIP_COPY_EDIT: usize = 8;
+const TIP_SUBCLASS: usize = 41;
 const MOUSE_LEAVE: u32 = 0x02a3;
 const DEFAULT_WIDTH: i32 = 440;
 const DEFAULT_HEIGHT: i32 = 760;
@@ -494,6 +505,10 @@ impl Window {
     }
 
     fn hover(&mut self, hit: Hit) {
+        // 编辑原文时固定当前预览，避免鼠标滑过其他记录把未保存的内容换掉。
+        if self.tip.as_ref().is_some_and(|tip| tip.is_editing()) {
+            return;
+        }
         // 鼠标停在哪一条，哪一条就是当前记录，不必先点一下。
         let mut selected_changed = false;
         if let Some(i) = hit.row() {
@@ -563,7 +578,80 @@ impl Window {
         self.redraw();
     }
 
+    fn tip_command(&mut self, db: &mut History, command: usize) -> Result<Action, String> {
+        let Some(tip) = &self.tip else {
+            return Ok(Action::Handled);
+        };
+        let id = tip.id;
+        let text = match command {
+            TIP_COPY_ALL => tip.full_text(),
+            TIP_COPY_SELECTION => tip.selected_text().unwrap_or_default(),
+            TIP_PASTE => tip.selected_text().unwrap_or_else(|| tip.full_text()),
+            TIP_SAVE | TIP_SAVE_AS | TIP_COPY_EDIT => tip.edited_text(),
+            _ => String::new(),
+        };
+        match command {
+            TIP_COPY_ALL | TIP_COPY_EDIT => {
+                crate::clipboard::write(self.hwnd, &opaste::Clip::Text(text))?;
+                if let Some(tip) = &self.tip {
+                    tip.notice(if command == TIP_COPY_EDIT { "已复制，原记录未改" } else { "已复制" });
+                }
+            }
+            TIP_COPY_SELECTION if !text.is_empty() => {
+                crate::clipboard::write(self.hwnd, &opaste::Clip::Text(text))?;
+                if let Some(tip) = &self.tip {
+                    tip.notice("已复制选中");
+                }
+            }
+            TIP_PASTE => {
+                crate::clipboard::write(self.hwnd, &opaste::Clip::Text(text))?;
+                crate::clipboard::paste(self.target)?;
+            }
+            TIP_EDIT => {
+                if let Some(tip) = &self.tip {
+                    tip.begin_edit()?;
+                }
+            }
+            TIP_CANCEL => {
+                let dirty = self.tip.as_ref().is_some_and(|tip| tip.dirty());
+                if dirty && !ask_discard(self.hwnd) {
+                    return Ok(Action::Handled);
+                }
+                if let Some(tip) = &self.tip {
+                    tip.cancel_edit();
+                }
+            }
+            TIP_SAVE => {
+                db.replace_text(id, &text)?;
+                if let Some(tip) = self.tip.as_mut() {
+                    tip.show_saved(&text)?;
+                }
+                self.view.refresh(db, self.visible)?;
+                self.align_rows();
+                self.redraw();
+            }
+            TIP_SAVE_AS => {
+                db.save(&opaste::Clip::Text(text))?;
+                self.clear_preview();
+                self.view.refresh(db, self.visible)?;
+                self.align_rows();
+                self.redraw();
+            }
+            _ => {}
+        }
+        Ok(Action::Handled)
+    }
+
     fn dismiss_preview(&mut self) {
+        if self.tip.as_ref().is_some_and(|tip| tip.is_editing() && tip.dirty())
+            && !ask_discard(self.hwnd)
+        {
+            return;
+        }
+        self.clear_preview();
+    }
+
+    fn clear_preview(&mut self) {
         if self.preview.is_some() {
             unsafe { KillTimer(self.hwnd, HIDE_PREVIEW) };
         }
@@ -609,9 +697,10 @@ impl Window {
                 }
             }
             other => {
+                let editable = matches!(other, opaste::Clip::Text(_) | opaste::Clip::Rich { .. });
                 if let Some(text) = clip_text(other) {
                     if text.chars().count() > 80 || text.contains('\n') {
-                        self.tip = Some(TextTip::show(self.hwnd, id, &text)?);
+                        self.tip = Some(TextTip::show(self.hwnd, id, &text, editable)?);
                     }
                 }
             }
@@ -734,6 +823,9 @@ impl Window {
                     return Ok(Action::Handled);
                 }
             }
+        }
+        if msg.message == TIP_ACTION && msg.hwnd == self.hwnd {
+            return self.tip_command(db, msg.wParam);
         }
         if let Some(tip) = &self.tip {
             if msg.message == WM_KEYDOWN {
@@ -1730,6 +1822,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+fn link_end(text: &[u16]) -> usize {
+    for prefix in [b"https://".as_slice(), b"http://".as_slice()] {
+        let matched = text.len() >= prefix.len()
+            && text.iter().zip(prefix.iter()).all(|(ch, byte)| *ch == u16::from(*byte));
+        if !matched {
+            continue;
+        }
+        return text
+            .iter()
+            .skip(prefix.len())
+            .position(|ch| matches!(*ch, 9 | 10 | 32))
+            .map(|end| end + prefix.len())
+            .unwrap_or(text.len());
+    }
+    0
+}
+
+fn ask_discard(owner: HWND) -> bool {
+    unsafe {
+        MessageBoxW(
+            owner,
+            wide("放弃未保存的修改？").as_ptr(),
+            w!("OPaste"),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) == IDYES
+    }
+}
+
 fn clip_text(clip: opaste::Clip) -> Option<String> {
     match clip {
         opaste::Clip::Text(text) | opaste::Clip::Rich { text, .. } => Some(text),
@@ -1751,15 +1871,22 @@ struct TipText {
     body: paint::Font,
     small: paint::Font,
     text: Vec<u16>,
+    original: String,
     starts: Vec<u32>,
     dpi: i32,
-    count: usize,
+    editable: bool,
+    count: Cell<usize>,
     first: Cell<i32>,
     wheel: Cell<i32>,
     grab: Cell<i32>,
     selecting: Cell<bool>,
     anchor: Cell<usize>,
     caret: Cell<usize>,
+    editing: Cell<bool>,
+    dirty: Cell<bool>,
+    editor: Cell<HWND>,
+    notice: Cell<&'static str>,
+    hot: Cell<Option<usize>>,
 }
 
 fn reading_rect(panel: RECT, work: RECT, dpi: i32) -> RECT {
@@ -1776,14 +1903,14 @@ fn reading_rect(panel: RECT, work: RECT, dpi: i32) -> RECT {
 }
 
 impl TipText {
-    fn new(width: i32, height: i32, dpi: i32, value: &str) -> Result<Self, String> {
+    fn new(width: i32, height: i32, dpi: i32, value: &str, editable: bool) -> Result<Self, String> {
         let px = |n| n * dpi / 96;
         let surface = paint::Surface::blank(width, height)?;
         let body = paint::Font::new(px(15), FW_NORMAL)?;
         let small = paint::Font::new(px(13), FW_NORMAL)?;
         unsafe { SelectObject(surface.dc, body.0) };
-        let text: Vec<u16> = value.replace("\r\n", "\n").replace('\r', "\n")
-            .replace('\t', "    ").encode_utf16().collect();
+        let normalized = value.replace("\r\n", "\n").replace('\r', "\n").replace('\t', "    ");
+        let text: Vec<u16> = normalized.encode_utf16().collect();
         // 只存行首偏移。滚动时仅绘制可见行，不反复排版整篇文本。
         let mut starts = vec![0];
         let mut start = 0;
@@ -1818,14 +1945,19 @@ impl TipText {
             }
         }
         Ok(Self {
-            surface, body, small, text, starts, dpi,
-            count: value.chars().count(),
+            surface, body, small, text, original: normalized, starts, dpi, editable,
+            count: Cell::new(value.chars().count()),
             first: Cell::new(0),
             wheel: Cell::new(0),
             grab: Cell::new(0),
             selecting: Cell::new(false),
             anchor: Cell::new(0),
             caret: Cell::new(0),
+            editing: Cell::new(false),
+            dirty: Cell::new(false),
+            editor: Cell::new(null_mut()),
+            notice: Cell::new(""),
+            hot: Cell::new(None),
         })
     }
 
@@ -1834,7 +1966,7 @@ impl TipText {
     }
 
     fn visible(&self) -> i32 {
-        ((self.surface.height - self.px(90)) / self.px(24)).max(1)
+        ((self.surface.height - self.px(100)) / self.px(24)).max(1)
     }
 
     fn limit(&self) -> i32 {
@@ -1842,8 +1974,8 @@ impl TipText {
     }
 
     fn thumb(&self) -> RECT {
-        let top = self.px(54);
-        let track = (self.surface.height - self.px(40) - top).max(1);
+        let top = self.px(48);
+        let track = (self.surface.height - self.px(52) - top).max(1);
         let height = (track * self.visible() / self.starts.len() as i32)
             .max(self.px(28)).min(track);
         let y = top + (i64::from(track - height) * i64::from(self.first.get())
@@ -1903,7 +2035,7 @@ impl TipText {
         if self.starts.is_empty() {
             return 0;
         }
-        let line = ((y - self.px(54)) / self.px(24) + self.first.get())
+        let line = ((y - self.px(48)) / self.px(24) + self.first.get())
             .clamp(0, self.starts.len() as i32 - 1) as usize;
         let start = self.starts[line] as usize;
         let end = self.starts.get(line + 1).map_or(self.text.len(), |n| *n as usize);
@@ -1936,13 +2068,177 @@ impl TipText {
     }
 
     fn place_caret(&self, hwnd: HWND, x: i32, y: i32) {
-        if y < self.px(54) {
+        if y < self.px(48) {
             self.scroll_to(hwnd, self.first.get() - 1);
-        } else if y >= self.surface.height - self.px(40) {
+        } else if y >= self.surface.height - self.px(52) {
             self.scroll_to(hwnd, self.first.get() + 1);
         }
         self.caret.set(self.offset_at(x, y));
         unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+
+    fn commands(&self) -> [(&'static str, usize, bool); 4] {
+        if self.editing.get() {
+            let dirty = self.dirty.get();
+            [
+                ("取消", TIP_CANCEL, true),
+                ("保存", TIP_SAVE, dirty),
+                ("另存", TIP_SAVE_AS, dirty),
+                ("复制", TIP_COPY_EDIT, true),
+            ]
+        } else {
+            [
+                ("全文", TIP_COPY_ALL, true),
+                ("选中", TIP_COPY_SELECTION, self.selected_text().is_some()),
+                ("粘贴", TIP_PASTE, true),
+                ("编辑", TIP_EDIT, self.editable),
+            ]
+        }
+    }
+
+    fn button_rect(&self, index: usize) -> RECT {
+        let gap = self.px(8);
+        let left = self.px(12);
+        let width = (self.surface.width - left * 2 - gap * 3) / 4;
+        let top = self.surface.height - self.px(44);
+        RECT {
+            left: left + (width + gap) * index as i32,
+            top,
+            right: left + (width + gap) * index as i32 + width,
+            bottom: top + self.px(32),
+        }
+    }
+
+    fn edited_text(&self) -> String {
+        let editor = self.editor.get();
+        if editor.is_null() {
+            return self.original.clone();
+        }
+        let length = unsafe { GetWindowTextLengthW(editor) }.max(0) as usize;
+        let mut buffer = vec![0u16; length + 1];
+        let read = unsafe { GetWindowTextW(editor, buffer.as_mut_ptr(), buffer.len() as i32) }.max(0) as usize;
+        buffer.truncate(read);
+        String::from_utf16_lossy(&buffer).replace("\r\n", "\n").replace('\r', "\n")
+    }
+
+    fn begin_edit(&self, hwnd: HWND) -> Result<(), String> {
+        if self.editing.get() || !self.editable {
+            return Ok(());
+        }
+        unsafe {
+            let edit = CreateWindowExW(
+                0,
+                w!("EDIT"),
+                null(),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
+                self.px(12),
+                self.px(48),
+                (self.surface.width - self.px(24)).max(1),
+                (self.surface.height - self.px(104)).max(1),
+                hwnd,
+                1 as HMENU,
+                GetModuleHandleW(null()),
+                null(),
+            );
+            if edit.is_null() {
+                return Err("无法打开文本编辑".into());
+            }
+            SendMessageW(edit, WM_SETFONT, self.body.0 as usize, 1);
+            let mut chars = self.text.clone();
+            chars.push(0);
+            SetWindowTextW(edit, chars.as_ptr());
+            SendMessageW(edit, EM_SETLIMITTEXT, 1_000_000, 0);
+            if SetWindowSubclass(edit, Some(tip_edit_proc), TIP_SUBCLASS, hwnd as usize) == 0 {
+                DestroyWindow(edit);
+                return Err("无法编辑文本".into());
+            }
+            self.editor.set(edit);
+            self.editing.set(true);
+            self.dirty.set(false);
+            self.notice.set("");
+            SetFocus(edit);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        Ok(())
+    }
+
+    fn cancel_edit(&self, hwnd: HWND) {
+        let edit = self.editor.replace(null_mut());
+        if !edit.is_null() {
+            unsafe {
+                RemoveWindowSubclass(edit, Some(tip_edit_proc), TIP_SUBCLASS);
+                DestroyWindow(edit);
+            }
+        }
+        self.editing.set(false);
+        self.dirty.set(false);
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+
+    fn mark_dirty(&self, hwnd: HWND) {
+        let text = self.edited_text();
+        self.dirty.set(text != self.original);
+        self.count.set(text.chars().count());
+        self.notice.set("");
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+
+    fn button_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.commands().into_iter().enumerate().find_map(|(index, (_, _, enabled))| {
+            let area = self.button_rect(index);
+            (enabled && x >= area.left && x < area.right && y >= area.top && y < area.bottom)
+                .then_some(index)
+        })
+    }
+
+    unsafe fn draw_buttons(&self, dc: HDC) {
+        let t = opaste::palette();
+        SelectObject(dc, self.small.0);
+        for (index, (name, _, enabled)) in self.commands().into_iter().enumerate() {
+            let area = self.button_rect(index);
+            let hot = self.hot.get() == Some(index);
+            let fill = if !enabled {
+                t.page
+            } else if hot {
+                t.blue
+            } else {
+                t.wash
+            };
+            SetDCBrushColor(dc, opaste::colorref(fill));
+            FillRect(dc, &area, GetStockObject(DC_BRUSH));
+            let color = if !enabled {
+                t.icon
+            } else if hot {
+                t.on_tooltip
+            } else {
+                t.ink
+            };
+            SetTextColor(dc, opaste::colorref(color));
+            let mut text_area = area;
+            DrawTextW(dc, wide(name).as_ptr(), -1, &mut text_area,
+                DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        }
+    }
+
+    /// 只读正文里的链接用蓝色。选中时仍让选区高亮优先。
+    unsafe fn draw_line(&self, dc: HDC, area: RECT, line: &[u16]) {
+        let t = opaste::palette();
+        let mut cursor = 0;
+        let mut x = area.left;
+        while cursor < line.len() {
+            let rest = &line[cursor..];
+            let link = link_end(rest);
+            let (count, color) = if link > 0 {
+                (link, t.blue_down)
+            } else {
+                let next = rest.iter().position(|ch| *ch == u16::from(b'h')).unwrap_or(rest.len());
+                (next.max(1), t.ink)
+            };
+            let piece = &rest[..count.min(rest.len())];
+            self.draw_piece(dc, x, area, piece, color);
+            x += self.text_width(piece);
+            cursor += piece.len();
+        }
     }
 
     unsafe fn draw(&self, target: HDC) {
@@ -1963,21 +2259,31 @@ impl TipText {
         fill(RECT { left: 0, top: 0, right: w, bottom: h }, t.card);
         fill(RECT { left: 0, top: 0, right: w, bottom: p(42) }, t.wash);
         SelectObject(dc, self.small.0);
-        label("原文预览", 0, p(42), t.blue_down, DT_LEFT);
-        label(&format!("{} 字符", self.count), 0, p(42), t.icon, DT_RIGHT);
-        fill(RECT { left: p(18), top: h - p(34), right: w - p(18), bottom: h - p(33) }, t.line);
-        label("拖选后 Ctrl+C", h - p(34), h, t.icon, DT_LEFT);
+        let title = if self.editing.get() { "编辑文本" } else { "原文预览" };
+        label(title, 0, p(42), t.blue_down, DT_LEFT);
+        let status = if !self.notice.get().is_empty() {
+            self.notice.get().to_string()
+        } else if self.dirty.get() {
+            "未保存".to_string()
+        } else {
+            format!("{} 字符", self.count.get())
+        };
+        label(&status, 0, p(42), t.icon, DT_RIGHT);
+        fill(RECT { left: p(12), top: h - p(52), right: w - p(12), bottom: h - p(51) }, t.line);
+        self.draw_buttons(dc);
         let first = self.first.get();
         let last = (first + self.visible()).min(self.starts.len() as i32);
-        if self.limit() > 0 {
+        if self.limit() > 0 && !self.editing.get() {
             fill(self.thumb(), t.meta);
-            label(&format!("{}–{} / {} 行", first + 1, last, self.starts.len()),
-                h - p(34), h, t.icon, DT_RIGHT);
+        }
+        if self.editing.get() {
+            BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+            return;
         }
         SelectObject(dc, self.body.0);
         let (sel_lo, sel_hi) = self.selection();
         for i in first..last {
-            let top = p(54) + (i - first) * p(24);
+            let top = p(48) + (i - first) * p(24);
             let start = self.starts[i as usize] as usize;
             let end = self.starts.get(i as usize + 1).map_or(self.text.len(), |&n| n as usize);
             let line = &self.text[start..end];
@@ -1993,7 +2299,7 @@ impl TipText {
                 self.draw_piece(dc, area.left + before, area, &line[mark_lo - start..mark_hi - start], t.on_tooltip);
                 self.draw_piece(dc, area.left + before + chosen, area, &line[mark_hi - start..], t.ink);
             } else if !line.is_empty() {
-                self.draw_piece(dc, area.left, area, line, t.ink);
+                self.draw_line(dc, area, line);
             }
         }
         BitBlt(target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
@@ -2011,7 +2317,50 @@ impl Drop for TextTip {
 }
 
 impl TextTip {
-    fn show(owner: HWND, id: i64, text: &str) -> Result<Self, String> {
+    fn is_editing(&self) -> bool {
+        self._state.editing.get()
+    }
+
+    fn dirty(&self) -> bool {
+        self._state.dirty.get()
+    }
+
+    fn full_text(&self) -> String {
+        String::from_utf16_lossy(&self._state.text)
+    }
+
+    fn edited_text(&self) -> String {
+        self._state.edited_text()
+    }
+
+    fn notice(&self, text: &'static str) {
+        self._state.notice.set(text);
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn begin_edit(&self) -> Result<(), String> {
+        self._state.begin_edit(self.hwnd)
+    }
+
+    fn cancel_edit(&self) {
+        self._state.cancel_edit(self.hwnd);
+    }
+
+    fn show_saved(&mut self, text: &str) -> Result<(), String> {
+        let width = self._state.surface.width;
+        let height = self._state.surface.height;
+        let dpi = self._state.dpi;
+        self._state.cancel_edit(self.hwnd);
+        self._state = Box::new(TipText::new(width, height, dpi, text, true)?);
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, std::ptr::from_ref(&*self._state) as isize);
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+        self.notice("已保存");
+        Ok(())
+    }
+
+    fn show(owner: HWND, id: i64, text: &str, editable: bool) -> Result<Self, String> {
         unsafe {
             let class = WNDCLASSW {
                 hInstance: GetModuleHandleW(null()),
@@ -2039,12 +2388,12 @@ impl TextTip {
             let r = reading_rect(panel, info.rcWork, dpi);
             let width = r.right - r.left;
             let height = r.bottom - r.top;
-            let state = Box::new(TipText::new(width, height, dpi, text)?);
+            let state = Box::new(TipText::new(width, height, dpi, text, editable)?);
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("OPaste.History.Tip"),
                 w!(""),
-                WS_POPUP,
+                WS_POPUP | WS_CLIPCHILDREN,
                 r.left,
                 r.top,
                 width,
@@ -2099,20 +2448,49 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             state.scroll_to(hwnd, state.first.get() - delta / 120 * 3);
             0
         }
+        WM_COMMAND if (wp >> 16) as u16 == 0x0300 => {
+            state.mark_dirty(hwnd);
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = wp as HDC;
+            let yellow = 0x00c4f4ff;
+            let background = if state.dirty.get() { yellow } else { opaste::colorref(opaste::palette().card) };
+            SetTextColor(dc, opaste::colorref(opaste::palette().ink));
+            SetBkColor(dc, background);
+            SetDCBrushColor(dc, background);
+            GetStockObject(DC_BRUSH) as LRESULT
+        }
+        WM_MOUSEMOVE if GetCapture() != hwnd => {
+            let (x, y) = point_of(lp);
+            let hot = state.button_at(x, y);
+            if state.hot.replace(hot) != hot {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_LBUTTONDOWN => {
             let (x, y) = point_of(lp);
+            if let Some(index) = state.button_at(x, y) {
+                let command = state.commands()[index].1;
+                PostMessageW(GetWindow(hwnd, GW_OWNER), TIP_ACTION, command, 0);
+                return 0;
+            }
+            if state.editing.get() {
+                return 0;
+            }
             let thumb = state.thumb();
-            if state.limit() > 0 && x >= thumb.left - state.px(6) {
+            if state.limit() > 0 && x >= thumb.left - state.px(6) && y >= state.px(48) {
                 if y < thumb.top {
                     state.scroll_to(hwnd, state.first.get() - state.visible());
-                } else if y >= thumb.bottom {
+                } else if y >= thumb.bottom && y < state.surface.height - state.px(52) {
                     state.scroll_to(hwnd, state.first.get() + state.visible());
-                } else {
+                } else if y < state.surface.height - state.px(52) {
                     state.selecting.set(false);
                     state.grab.set(y - thumb.top);
                     SetCapture(hwnd);
                 }
-            } else if y >= state.px(42) && y < state.surface.height - state.px(34) {
+            } else if y >= state.px(48) && y < state.surface.height - state.px(52) {
                 let offset = state.offset_at(x, y);
                 state.anchor.set(offset);
                 state.caret.set(offset);
@@ -2133,9 +2511,9 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_MOUSEMOVE if GetCapture() == hwnd => {
             let thumb = state.thumb();
-            let range = (state.surface.height - state.px(40) - state.px(54)
+            let range = (state.surface.height - state.px(52) - state.px(48)
                 - (thumb.bottom - thumb.top)).max(1);
-            let y = (point_of(lp).1 - state.grab.get() - state.px(54)).clamp(0, range);
+            let y = (point_of(lp).1 - state.grab.get() - state.px(48)).clamp(0, range);
             state.scroll_to(hwnd, (i64::from(y) * i64::from(state.limit()) / i64::from(range)) as i32);
             0
         }
@@ -2158,4 +2536,19 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
+}
+
+unsafe extern "system" fn tip_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    parent: usize,
+) -> LRESULT {
+    if msg == WM_KEYDOWN && wp == VK_ESCAPE as usize {
+        PostMessageW(GetWindow(parent as HWND, GW_OWNER), TIP_ACTION, TIP_CANCEL, 0);
+        return 0;
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
 }

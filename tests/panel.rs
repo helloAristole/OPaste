@@ -6,6 +6,10 @@ mod clipboard {
     pub fn write(_hwnd: HWND, _clip: &opaste::Clip) -> Result<(), String> {
         panic!("面板测试未预期写入剪贴板")
     }
+
+    pub fn paste(_hwnd: HWND) -> Result<(), String> {
+        panic!("面板测试未预期粘贴")
+    }
 }
 
 #[path = "../src/history.rs"]

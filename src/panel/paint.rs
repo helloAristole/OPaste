@@ -2041,7 +2041,7 @@ mod tests {
     #[test]
     fn reading_window_keeps_the_last_line_and_scrolls_to_it() {
         let value = "长文本自动换行🐳".repeat(800) + "\r\n最后一行 🐳";
-        let tip = super::super::TipText::new(510, 570, 120, &value).unwrap();
+        let tip = super::super::TipText::new(510, 570, 120, &value, true).unwrap();
         let last = *tip.starts.last().unwrap() as usize;
         assert!(last > 4000);
         assert_eq!(String::from_utf16(&tip.text[last..]).unwrap(), "最后一行 🐳");
@@ -2056,7 +2056,12 @@ mod tests {
         tip.first.set(tip.limit());
         assert_eq!(tip.first.get() + tip.visible(), tip.starts.len() as i32);
         assert!(tip.thumb().top > top.top);
-        assert_eq!(tip.thumb().bottom, 570 - 50);
+        assert_eq!(tip.thumb().bottom, 570 - 65);
+        let edit = tip.button_rect(3);
+        assert_eq!(tip.button_at((edit.left + edit.right) / 2, (edit.top + edit.bottom) / 2), Some(3));
+        assert_eq!(tip.commands()[3].1, super::super::TIP_EDIT);
+        let link: Vec<u16> = "https://example.com/a b".encode_utf16().collect();
+        assert!(super::super::link_end(&link) > 8);
     }
 
     fn history() -> View {

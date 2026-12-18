@@ -914,3 +914,24 @@ fn invalid_sizes_and_paths_are_rejected_before_storage() {
     assert!(db.save(&Clip::Files(vec!["a\0b".into()])).is_err());
     assert!(db.list("", Filter::All, 0).unwrap().is_empty());
 }
+
+#[test]
+fn replacing_text_keeps_the_record_and_drops_stale_formatting() {
+    let dir = TempDir::new();
+    let mut db = dir.open(Limits::default());
+    db.save(&Clip::Rich {
+        text: "原文".into(),
+        html: b"<html><b>original</b></html>".to_vec(),
+    })
+    .unwrap();
+    db.save(&Clip::Text("另一条".into())).unwrap();
+    let rows = db.list("", Filter::All, 0).unwrap();
+    let original = rows.iter().find(|row| row.label == "原文").unwrap().id;
+    let other = rows.iter().find(|row| row.label == "另一条").unwrap().id;
+    db.replace_text(original, "改过的原文").unwrap();
+    assert!(matches!(db.get(original).unwrap(), Clip::Text(text) if text == "改过的原文"));
+    assert_eq!(db.list("", Filter::All, 0).unwrap().iter().find(|row| row.id == original).unwrap().label, "改过的原文");
+    assert!(db.replace_text(original, "另一条").is_err());
+    assert!(matches!(db.get(other).unwrap(), Clip::Text(text) if text == "另一条"));
+    assert!(db.replace_text(other, "").is_err());
+}

@@ -644,6 +644,67 @@ impl History {
         Ok(())
     }
 
+    /// 改这一条文本本身。富文本会改成纯文本；内容与另一条完全相同时不覆盖。
+    pub fn replace_text(&mut self, id: i64, text: &str) -> Result<(), String> {
+        if text.is_empty() || text.len() > MAX_TEXT {
+            return Err("文本为空或过大".into());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"text");
+        hash.update((text.len() as u64).to_le_bytes());
+        hash.update(text.as_bytes());
+        let digest: [u8; 32] = hash.finalize().into();
+        let label = text
+            .chars()
+            .take(160)
+            .collect::<String>()
+            .replace(['\r', '\n', '\t'], " ");
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(error)?;
+        let found = tx
+            .query_row(
+                "SELECT kind, bytes, favorite OR pinned FROM entries WHERE id=?",
+                [id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .map_err(|_| "记录不存在".to_string())?;
+        if found.0 != "text" {
+            return Err("只能修改文本记录".into());
+        }
+        let clash: i64 = tx
+            .query_row(
+                "SELECT count(*) FROM entries WHERE digest=? AND id<>?",
+                params![digest, id],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if clash > 0 {
+            return Err("历史里已经有相同内容".into());
+        }
+        let delta = text.len() as i64 - found.1;
+        tx.execute("UPDATE contents SET body=?, data=NULL WHERE id=?", params![text, id])
+            .map_err(error)?;
+        tx.execute(
+            "UPDATE entries SET digest=?, label=?, bytes=? WHERE id=?",
+            params![digest, label, text.len() as i64, id],
+        )
+        .map_err(error)?;
+        tx.execute(
+            "UPDATE byte_usage SET total=total+?, protected=protected+?",
+            params![delta, if found.2 == 0 { 0 } else { delta }],
+        )
+        .map_err(error)?;
+        tx.commit().map_err(error)
+    }
+
     pub fn set_note(&mut self, id: i64, note: &str) -> Result<(), String> {
         if note.contains('\0') || note.chars().count() > 4096 {
             return Err("备注不能包含空字符或超过 4096 个字符".into());
