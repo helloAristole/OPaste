@@ -11,6 +11,22 @@ const CHANGE_ICON: usize = 38;
 const EDIT_TEXT: usize = 39;
 const GROUP: usize = 100;
 
+pub(super) fn text_options(owner: HWND, editing: bool, dirty: bool, selected: bool) -> Result<usize, String> {
+    let menu = Menu::new()?;
+    if editing {
+        menu.add(TIP_COPY_EDIT, "仅复制，不保存", 0);
+        menu.add(TIP_SAVE_AS, "另存为新记录", if dirty { 0 } else { MF_GRAYED });
+    } else {
+        if selected {
+            menu.add(TIP_COPY_ALL, "复制全文", 0);
+        }
+        menu.add(TIP_PASTE, if selected { "粘贴选中内容" } else { "粘贴全文" }, 0);
+    }
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) };
+    Ok(menu.show_at(owner, point))
+}
+
 struct Menu(HMENU);
 
 impl Menu {

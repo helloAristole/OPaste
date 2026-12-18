@@ -2039,7 +2039,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_preview_actions_fit_the_footer() {
+    fn text_preview_actions_fit_the_header() {
         use windows_sys::Win32::Foundation::SIZE;
         let text = "周五下午三点讨论新版设计。\n\n请带上两张不同缩放比例的截图，重点看文字排版和图片预览。\nhttps://example.com/design/review";
         for (width, height, dpi) in [(260, 268, 96), (510, 335, 120)] {
@@ -2054,22 +2054,32 @@ mod tests {
                     GetTextExtentPoint32W(tip.surface.dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
                 }
                 assert!(size.cx < button.right - button.left);
-                assert!(button.bottom < height && button.right < width);
+                assert!(button.bottom < tip.px(42) && button.right < width);
             }
             unsafe {
                 tip.draw(target.dc);
                 GdiFlush();
             }
             if dpi == 120 && std::env::var_os("OPASTE_PANEL_PREVIEW").is_some() {
-                let pixels = unsafe { std::slice::from_raw_parts(target.bits, (width * height) as usize) };
-                let rgba: Vec<u8> = pixels.iter().flat_map(|p| {
-                    let [b, g, r, _] = p.to_le_bytes();
-                    [r, g, b, 255]
-                }).collect();
-                let file = std::fs::File::create("target/opaste-text-preview.png").unwrap();
-                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+                let export = |name: &str, rows: i32| {
+                    let pixels = unsafe { std::slice::from_raw_parts(target.bits, (width * rows) as usize) };
+                    let rgba: Vec<u8> = pixels.iter().flat_map(|p| {
+                        let [b, g, r, _] = p.to_le_bytes();
+                        [r, g, b, 255]
+                    }).collect();
+                    let file = std::fs::File::create(format!("target/{name}.png")).unwrap();
+                    let mut encoder = png::Encoder::new(file, width as u32, rows as u32);
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+                };
+                export("opaste-text-preview", height);
+                tip.editing.set(true);
+                tip.dirty.set(true);
+                unsafe {
+                    tip.draw(target.dc);
+                    GdiFlush();
+                }
+                export("opaste-edit-header", tip.px(42));
             }
         }
     }
@@ -2092,10 +2102,18 @@ mod tests {
         tip.first.set(tip.limit());
         assert_eq!(tip.first.get() + tip.visible(), tip.starts.len() as i32);
         assert!(tip.thumb().top > top.top);
-        assert_eq!(tip.thumb().bottom, 570 - 65);
-        let edit = tip.button_rect(3);
-        assert_eq!(tip.button_at((edit.left + edit.right) / 2, (edit.top + edit.bottom) / 2), Some(3));
-        assert_eq!(tip.commands()[3].1, super::super::TIP_EDIT);
+        assert_eq!(tip.thumb().bottom, 570 - 15);
+        let edit = tip.button_rect(1);
+        assert_eq!(tip.button_at((edit.left + edit.right) / 2, (edit.top + edit.bottom) / 2), Some(1));
+        assert_eq!(tip.commands()[1].1, super::super::TIP_EDIT);
+        assert_eq!(tip.commands()[2].1, super::super::TIP_COPY_SELECTION);
+        tip.caret.set(0);
+        assert_eq!(tip.commands()[2].1, super::super::TIP_COPY_ALL);
+        tip.editing.set(true);
+        assert_eq!(tip.commands()[0].1, super::super::TIP_CANCEL);
+        assert_eq!(tip.commands()[2], ("保存", super::super::TIP_SAVE, false));
+        tip.dirty.set(true);
+        assert!(tip.commands()[2].2);
         let link: Vec<u16> = "https://example.com/a b".encode_utf16().collect();
         assert!(super::super::link_end(&link) > 8);
     }
