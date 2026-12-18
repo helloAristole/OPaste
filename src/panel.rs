@@ -494,7 +494,18 @@ impl Window {
     }
 
     fn hover(&mut self, hit: Hit) {
+        // 鼠标停在哪一条，哪一条就是当前记录，不必先点一下。
+        let mut selected_changed = false;
+        if let Some(i) = hit.row() {
+            if self.view.selected != i && self.view.rows.get(i).is_some() {
+                self.view.selected = i;
+                selected_changed = true;
+            }
+        }
         if self.view.hover == hit {
+            if selected_changed {
+                self.redraw();
+            }
             return;
         }
         if self.view.hover == Hit::Nothing {
