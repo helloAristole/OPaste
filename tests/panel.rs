@@ -202,6 +202,19 @@ fn reopening_the_panel_returns_to_favorites() {
 }
 
 #[test]
+fn short_text_and_preview_edit_survive_focus_and_refresh() {
+    let _guard = PANEL_WINDOW.lock().unwrap();
+    database(|db| {
+        db.save(&Clip::Text("短文\t测试".into())).unwrap();
+        let id = db.list("", Filter::All, 0).unwrap()[0].id;
+        let mut window = panel::Window::hidden(db, std::ptr::null_mut()).unwrap();
+        window.simulate_text_edit(db, id);
+        assert!(matches!(db.get(id).unwrap(), Clip::Text(text) if text == "修改后\n第二行"));
+        assert_eq!(db.list("", Filter::All, 0).unwrap()[0].label, "新复制的内容");
+    });
+}
+
+#[test]
 fn note_survives_panel_deactivation_and_capture_refresh() {
     let _guard = PANEL_WINDOW.lock().unwrap();
     database(|db| {

@@ -8,6 +8,7 @@ const COLLECT: usize = 35;
 const STOP: usize = 36;
 const RENAME: usize = 37;
 const CHANGE_ICON: usize = 38;
+const EDIT_TEXT: usize = 39;
 const GROUP: usize = 100;
 
 struct Menu(HMENU);
@@ -102,6 +103,9 @@ impl Window {
             menu.add(PLAIN, "粘贴纯文本\tShift + Enter", 0);
         }
         menu.add(COPY, "复制", 0);
+        if row.kind == Filter::Text {
+            menu.add(EDIT_TEXT, "编辑文本…", 0);
+        }
         menu.add(
             FAVORITE,
             if row.favorite {
@@ -123,6 +127,7 @@ impl Window {
         }
         menu.add(DELETE, "删除…", 0);
         match menu.show(self.hwnd) {
+            EDIT_TEXT => self.edit_text(db, row.id)?,
             NOTE => self.open_prompt(prompt::Purpose::Note(row.id), &row.note.clone())?,
             ASSIGN => self.groups(db, true)?,
             cmd => return Ok(self.action(cmd)),

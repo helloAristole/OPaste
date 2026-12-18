@@ -2039,6 +2039,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn text_preview_actions_fit_the_footer() {
+        use windows_sys::Win32::Foundation::SIZE;
+        let text = "周五下午三点讨论新版设计。\n\n请带上两张不同缩放比例的截图，重点看文字排版和图片预览。\nhttps://example.com/design/review";
+        for (width, height, dpi) in [(260, 268, 96), (510, 335, 120)] {
+            let tip = super::super::TipText::new(width, height, dpi, text, true).unwrap();
+            let target = Surface::blank(width, height).unwrap();
+            for (index, (name, _, _)) in tip.commands().into_iter().enumerate() {
+                let button = tip.button_rect(index);
+                unsafe { SelectObject(tip.surface.dc, tip.small.0) };
+                let mut size = SIZE::default();
+                let label = wide(name);
+                unsafe {
+                    GetTextExtentPoint32W(tip.surface.dc, label.as_ptr(), label.len() as i32 - 1, &mut size);
+                }
+                assert!(size.cx < button.right - button.left);
+                assert!(button.bottom < height && button.right < width);
+            }
+            unsafe {
+                tip.draw(target.dc);
+                GdiFlush();
+            }
+            if dpi == 120 && std::env::var_os("OPASTE_PANEL_PREVIEW").is_some() {
+                let pixels = unsafe { std::slice::from_raw_parts(target.bits, (width * height) as usize) };
+                let rgba: Vec<u8> = pixels.iter().flat_map(|p| {
+                    let [b, g, r, _] = p.to_le_bytes();
+                    [r, g, b, 255]
+                }).collect();
+                let file = std::fs::File::create("target/opaste-text-preview.png").unwrap();
+                let mut encoder = png::Encoder::new(file, width as u32, height as u32);
+                encoder.set_color(png::ColorType::Rgba);
+                encoder.write_header().unwrap().write_image_data(&rgba).unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn reading_window_keeps_the_last_line_and_scrolls_to_it() {
         let value = "长文本自动换行🐳".repeat(800) + "\r\n最后一行 🐳";
         let tip = super::super::TipText::new(510, 570, 120, &value, true).unwrap();
