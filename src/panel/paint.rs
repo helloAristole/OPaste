@@ -2042,9 +2042,25 @@ mod tests {
     fn text_preview_actions_fit_the_header() {
         use windows_sys::Win32::Foundation::SIZE;
         let text = "周五下午三点讨论新版设计。\n\n请带上两张不同缩放比例的截图，重点看文字排版和图片预览。\nhttps://example.com/design/review";
-        for (width, height, dpi) in [(260, 268, 96), (510, 335, 120)] {
+        for (width, height, dpi) in [(260, 268, 96), (510, 335, 120), (390, 402, 144), (816, 536, 192)] {
             let tip = super::super::TipText::new(width, height, dpi, text, true).unwrap();
             let target = Surface::blank(width, height).unwrap();
+            let positions = || [0, 1, 2].map(|i| {
+                let r = tip.button_rect(i);
+                (r.left, r.top, r.right, r.bottom)
+            });
+            let original = positions();
+            assert_eq!(original[1].0 - original[0].2, original[2].0 - original[1].2);
+            for (left, top, right, bottom) in original {
+                assert_eq!(right - left, original[0].2 - original[0].0);
+                assert_eq!((top, bottom), (original[0].1, original[0].3));
+            }
+            tip.caret.set(3);
+            assert_eq!(positions(), original);
+            tip.editing.set(true);
+            assert_eq!(positions(), original);
+            tip.editing.set(false);
+            tip.caret.set(0);
             for (index, (name, _, _)) in tip.commands().into_iter().enumerate() {
                 let button = tip.button_rect(index);
                 unsafe { SelectObject(tip.surface.dc, tip.small.0) };
@@ -2103,17 +2119,19 @@ mod tests {
         assert_eq!(tip.first.get() + tip.visible(), tip.starts.len() as i32);
         assert!(tip.thumb().top > top.top);
         assert_eq!(tip.thumb().bottom, 570 - 15);
-        let edit = tip.button_rect(1);
-        assert_eq!(tip.button_at((edit.left + edit.right) / 2, (edit.top + edit.bottom) / 2), Some(1));
-        assert_eq!(tip.commands()[1].1, super::super::TIP_EDIT);
-        assert_eq!(tip.commands()[2].1, super::super::TIP_COPY_SELECTION);
+        let edit = tip.button_rect(2);
+        let action = || tip.button_at((edit.left + edit.right) / 2, (edit.top + edit.bottom) / 2)
+            .map(|index| tip.commands()[index].1);
+        assert_eq!(action(), Some(super::super::TIP_EDIT));
+        assert_eq!(tip.commands()[1].1, super::super::TIP_COPY_SELECTION);
         tip.caret.set(0);
-        assert_eq!(tip.commands()[2].1, super::super::TIP_COPY_ALL);
+        assert_eq!(tip.commands()[1].1, super::super::TIP_COPY_ALL);
         tip.editing.set(true);
-        assert_eq!(tip.commands()[0].1, super::super::TIP_CANCEL);
-        assert_eq!(tip.commands()[2], ("保存", super::super::TIP_SAVE, false));
+        assert_eq!(tip.commands()[0].1, super::super::TIP_MORE);
+        assert_eq!(tip.commands()[1].1, super::super::TIP_COPY_EDIT);
+        assert_eq!(action(), Some(super::super::TIP_SAVE));
         tip.dirty.set(true);
-        assert!(tip.commands()[2].2);
+        assert_eq!(action(), Some(super::super::TIP_SAVE));
         let link: Vec<u16> = "https://example.com/a b".encode_utf16().collect();
         assert!(super::super::link_end(&link) > 8);
     }

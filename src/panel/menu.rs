@@ -14,8 +14,8 @@ const GROUP: usize = 100;
 pub(super) fn text_options(owner: HWND, editing: bool, dirty: bool, selected: bool) -> Result<usize, String> {
     let menu = Menu::new()?;
     if editing {
-        menu.add(TIP_COPY_EDIT, "仅复制，不保存", 0);
         menu.add(TIP_SAVE_AS, "另存为新记录", if dirty { 0 } else { MF_GRAYED });
+        menu.add(TIP_CANCEL, "返回预览\tEsc", 0);
     } else {
         if selected {
             menu.add(TIP_COPY_ALL, "复制全文", 0);

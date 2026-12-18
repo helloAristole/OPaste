@@ -434,10 +434,20 @@ impl Window {
         };
         self.handle(&command, db).unwrap();
         assert!(!self.tip.as_ref().unwrap().is_editing());
+        let state = &self.tip.as_ref().unwrap()._state;
+        state.anchor.set(4);
+        state.caret.set(7);
         command.wParam = TIP_EDIT;
         self.handle(&command, db).unwrap();
         assert!(self.tip.as_ref().unwrap().is_editing());
         assert_eq!(self.tip.as_ref().unwrap().edited_text(), "修改后\n第二行");
+        let tip = self.tip.as_ref().unwrap();
+        unsafe {
+            SendMessageW(tip._state.editor.get(), WM_CHAR, '新' as usize, 1);
+        }
+        assert_eq!(tip.edited_text(), "修改后\n新");
+        unsafe { SendMessageW(tip._state.editor.get(), WM_UNDO, 0, 0) };
+        assert!(!tip.dirty());
         command.wParam = TIP_CANCEL;
         self.handle(&command, db).unwrap();
         assert!(!self.tip.as_ref().unwrap().is_editing());
@@ -688,11 +698,16 @@ impl Window {
             TIP_COPY_ALL | TIP_PASTE => !tip.is_editing(),
             TIP_COPY_SELECTION => !tip.is_editing() && selected,
             TIP_EDIT => !tip.is_editing() && state.editable,
-            TIP_SAVE | TIP_SAVE_AS => tip.is_editing() && tip.dirty(),
-            TIP_COPY_EDIT | TIP_CANCEL => tip.is_editing(),
+            TIP_SAVE_AS => tip.is_editing() && tip.dirty(),
+            TIP_SAVE | TIP_COPY_EDIT | TIP_CANCEL => tip.is_editing(),
             _ => false,
         };
         if !enabled {
+            return Ok(Action::Handled);
+        }
+        // 原位再点一次即可退出编辑，未改动时不重写原文或移除富文本格式。
+        if command == TIP_SAVE && !tip.dirty() {
+            tip.cancel_edit();
             return Ok(Action::Handled);
         }
         let text = match command {
@@ -2230,37 +2245,32 @@ impl TipText {
     fn commands(&self) -> [(&'static str, usize, bool); 3] {
         if self.editing.get() {
             [
-                ("‹ 返回", TIP_CANCEL, true),
-                ("…", TIP_MORE, true),
-                ("保存", TIP_SAVE, self.dirty.get()),
+                ("更多", TIP_MORE, true),
+                ("复制", TIP_COPY_EDIT, true),
+                ("保存", TIP_SAVE, true),
             ]
         } else {
             let copy = if self.anchor.get() == self.caret.get() {
                 ("复制", TIP_COPY_ALL, true)
             } else {
-                ("复制选中", TIP_COPY_SELECTION, true)
+                ("复制", TIP_COPY_SELECTION, true)
             };
             [
-                ("…", TIP_MORE, true),
-                ("编辑", TIP_EDIT, self.editable),
+                ("更多", TIP_MORE, true),
                 copy,
+                ("编辑", TIP_EDIT, self.editable),
             ]
         }
     }
 
     fn button_rect(&self, index: usize) -> RECT {
         let p = |n| self.px(n);
-        let right = self.surface.width - p(10);
-        let wide = !self.editing.get() && self.anchor.get() != self.caret.get();
-        let primary = right - p(if wide { 72 } else { 52 });
-        let (left, right) = match (self.editing.get(), index) {
-            (true, 0) => (p(8), p(66)),
-            (true, 1) => (primary - p(38), primary - p(6)),
-            (false, 0) => (primary - p(84), primary - p(54)),
-            (false, 1) => (primary - p(52), primary - p(4)),
-            _ => (primary, right),
-        };
-        RECT { left, top: p(7), right, bottom: p(35) }
+        // 操作位置只随窗口宽度变化，选中文字、切换编辑时不移动。
+        let width = p(58).min((self.surface.width - p(116)) / 3).max(p(38));
+        let gap = p(6);
+        let right = self.surface.width - p(16) - (2 - index as i32) * (width + gap);
+        let top = (p(42) - p(28)) / 2;
+        RECT { left: right - width, top, right, bottom: top + p(28) }
     }
 
     fn edited_text(&self) -> String {
@@ -2285,9 +2295,9 @@ impl TipText {
                 w!("EDIT"),
                 null(),
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
-                self.px(12),
+                self.px(16),
                 self.px(48),
-                (self.surface.width - self.px(24)).max(1),
+                (self.surface.width - self.px(32)).max(1),
                 (self.surface.height - self.px(48) - self.px(TIP_BOTTOM)).max(1),
                 hwnd,
                 1 as HMENU,
@@ -2318,6 +2328,24 @@ impl TipText {
             if IsWindowVisible(hwnd) != 0 {
                 SetForegroundWindow(hwnd);
                 SetFocus(edit);
+            }
+            // 预览展开了制表符，编辑框使用 CRLF。切换时把选区还原到原文位置。
+            let (start, end) = self.selection();
+            if start != end {
+                let mut display = 0;
+                let mut first = 0;
+                let mut last = 0;
+                for ch in self.original.encode_utf16() {
+                    if display >= end {
+                        break;
+                    }
+                    display += if ch == 9 { 4 } else { 1 };
+                    last += if ch == 10 { 2 } else { 1 };
+                    if display <= start {
+                        first = last;
+                    }
+                }
+                SendMessageW(edit, EM_SETSEL, first as usize, last as isize);
             }
             InvalidateRect(hwnd, null(), 0);
         }
@@ -2372,32 +2400,17 @@ impl TipText {
         for (index, (name, command, enabled)) in self.commands().into_iter().enumerate() {
             let area = self.button_rect(index);
             let hot = self.hot.get() == Some(index);
-            if command == TIP_EDIT && !enabled {
-                continue;
-            }
-            let primary = matches!(command, TIP_COPY_ALL | TIP_COPY_SELECTION | TIP_SAVE);
+            let primary = matches!(command, TIP_EDIT | TIP_SAVE);
             let (fill, border, color) = match (enabled, primary, hot) {
                 (false, _, _) => (t.page, t.line, t.muted),
                 (true, true, true) => (0x194dab, 0x194dab, 0xffffff),
                 (true, true, false) => (0x245fd4, 0x245fd4, 0xffffff),
-                (true, false, true) => (t.wash, t.wash, t.ink),
-                (true, false, false) => (t.card, t.card, t.icon),
+                (true, false, true) => (t.wash, t.blue, t.ink),
+                (true, false, false) => (t.page, t.line, t.ink),
             };
             SetDCBrushColor(dc, opaste::colorref(fill));
             SetDCPenColor(dc, opaste::colorref(border));
             RoundRect(dc, area.left, area.top, area.right, area.bottom, radius, radius);
-            if command == TIP_MORE {
-                let y = (area.top + area.bottom) / 2;
-                let dot = self.px(3);
-                SetDCBrushColor(dc, opaste::colorref(color));
-                SetDCPenColor(dc, opaste::colorref(color));
-                for offset in [-5, 0, 5] {
-                    let x = (area.left + area.right) / 2 + self.px(offset);
-                    RoundRect(dc, x - dot / 2, y - dot / 2, x + dot - dot / 2,
-                        y + dot - dot / 2, dot, dot);
-                }
-                continue;
-            }
             SetTextColor(dc, opaste::colorref(color));
             let mut text_area = area;
             DrawTextW(dc, wide(name).as_ptr(), -1, &mut text_area,
@@ -2445,24 +2458,29 @@ impl TipText {
         SetBkMode(dc, TRANSPARENT as i32);
         fill(RECT { left: p(16), top: p(41), right: w - p(16), bottom: p(42) }, t.line);
         let editing = self.editing.get();
-        let status_end = self.button_rect(usize::from(editing)).left - p(4);
-        let compact_notice = !editing && !self.notice.get().is_empty() && status_end < p(146);
-        if !editing && !compact_notice {
-            SelectObject(dc, self.body.0);
-            label("原文预览", p(16), status_end, t.ink);
-        }
-        SelectObject(dc, self.small.0);
+        let status_end = self.button_rect(0).left - p(6);
+        let selected = !editing && self.anchor.get() != self.caret.get();
+        let title = if editing { "编辑文本" } else { "原文预览" };
         let status = if !self.notice.get().is_empty() {
             self.notice.get().to_string()
         } else if self.dirty.get() {
             "未保存".to_string()
+        } else if selected {
+            "已选中".to_string()
         } else {
             format!("{} 字符", self.count.get())
         };
-        let status_start = if editing { p(74) } else if compact_notice { p(16) } else { p(86) };
-        if status_end - status_start >= p(60) {
-            let color = if self.dirty.get() { t.blue_down } else { t.muted };
-            label(&status, status_start, status_end, color);
+        let show_status = self.dirty.get() || selected || !self.notice.get().is_empty();
+        let color = if show_status { t.blue_down } else { t.muted };
+        SelectObject(dc, self.body.0);
+        if status_end < p(146) && show_status {
+            label(&status, p(16), status_end, color);
+        } else {
+            label(title, p(16), status_end, t.ink);
+            if status_end >= p(146) {
+                SelectObject(dc, self.small.0);
+                label(&status, p(86), status_end, color);
+            }
         }
         self.draw_buttons(dc);
         let first = self.first.get();
