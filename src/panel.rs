@@ -441,6 +441,16 @@ impl Window {
         command.wParam = TIP_CANCEL;
         self.handle(&command, db).unwrap();
         assert!(!self.tip.as_ref().unwrap().is_editing());
+        // 隐藏窗口不会自然获得焦点，模拟从编辑器切回面板时的框架消息。
+        let (width, height) = self.frame_size();
+        unsafe {
+            assert_ne!(SendMessageW(self.hwnd, WM_NCACTIVATE, 0, 0), 0);
+            SendMessageW(self.hwnd, WM_NCACTIVATE, 1, 0);
+            let mut area = RECT { left: 0, top: 0, right: width, bottom: height };
+            SendMessageW(self.hwnd, WM_NCCALCSIZE, 0, (&raw mut area) as isize);
+            assert_eq!((area.left, area.top, area.right, area.bottom), (0, 0, width, height));
+        }
+        assert_eq!(self.hit_at(1, height / 2), HTLEFT as isize);
     }
 
     #[cfg(test)]
@@ -1842,7 +1852,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             0
         }
-        WM_NCCALCSIZE if wp != 0 => 0,
+        // 保留 WS_THICKFRAME 的缩放能力，但两种尺寸计算都让面板画满整个窗口。
+        WM_NCCALCSIZE => 0,
+        // 允许焦点正常切换，避免从编辑器返回时系统叠画一圈标准边框。
+        WM_NCACTIVATE => DefWindowProcW(hwnd, msg, wp, -1),
+        WM_NCPAINT => 0,
         WM_NCHITTEST => {
             let x = (lp & 0xffff) as u16 as i16 as i32;
             let y = ((lp >> 16) & 0xffff) as u16 as i16 as i32;
