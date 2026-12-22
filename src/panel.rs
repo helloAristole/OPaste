@@ -75,6 +75,7 @@ const TIP_SAVE: usize = 6;
 const TIP_SAVE_AS: usize = 7;
 const TIP_COPY_EDIT: usize = 8;
 const TIP_MORE: usize = 9;
+const TIP_ESCAPE: usize = 10;
 const TIP_BOTTOM: i32 = 12;
 const TIP_NOTICE_TIMER: usize = 1;
 const TIP_SUBCLASS: usize = 41;
@@ -446,11 +447,24 @@ impl Window {
             SendMessageW(tip._state.editor.get(), WM_CHAR, '新' as usize, 1);
         }
         assert_eq!(tip.edited_text(), "修改后\n新");
+        assert!(tip.dirty());
         unsafe { SendMessageW(tip._state.editor.get(), WM_UNDO, 0, 0) };
         assert!(!tip.dirty());
+        // 撤销到原文后，Esc 应直接退出编辑。
+        command.wParam = TIP_ESCAPE;
+        self.handle(&command, db).unwrap();
+        let tip = self.tip.as_ref().unwrap();
+        assert!(!tip.is_editing());
+        assert_eq!(tip.full_text(), "修改后\n第二行");
+        let editor = tip._state.editor.get();
+        assert!(!editor.is_null());
+        command.wParam = TIP_EDIT;
+        self.handle(&command, db).unwrap();
+        let tip = self.tip.as_ref().unwrap();
+        assert_eq!(tip._state.editor.get(), editor);
+        assert_eq!(tip.edited_text(), "修改后\n第二行");
         command.wParam = TIP_CANCEL;
         self.handle(&command, db).unwrap();
-        assert!(!self.tip.as_ref().unwrap().is_editing());
         // 隐藏窗口不会自然获得焦点，模拟从编辑器切回面板时的框架消息。
         let (width, height) = self.frame_size();
         unsafe {
@@ -699,7 +713,7 @@ impl Window {
             TIP_COPY_SELECTION => !tip.is_editing() && selected,
             TIP_EDIT => !tip.is_editing() && state.editable,
             TIP_SAVE_AS => tip.is_editing() && tip.dirty(),
-            TIP_SAVE | TIP_COPY_EDIT | TIP_CANCEL => tip.is_editing(),
+            TIP_SAVE | TIP_COPY_EDIT | TIP_CANCEL | TIP_ESCAPE => tip.is_editing(),
             _ => false,
         };
         if !enabled {
@@ -735,9 +749,8 @@ impl Window {
                 crate::clipboard::paste(self.target)?;
             }
             TIP_EDIT => self.edit_text(db, id)?,
-            TIP_CANCEL => {
-                let dirty = self.tip.as_ref().is_some_and(|tip| tip.dirty());
-                if dirty && !ask_discard(tip.hwnd) {
+            TIP_ESCAPE | TIP_CANCEL => {
+                if tip.dirty() && !ask_discard(tip.hwnd) {
                     tip.focus_editor();
                     return Ok(Action::Handled);
                 }
@@ -889,7 +902,7 @@ impl Window {
                     tip.focus_editor();
                 }
                 WM_KEYDOWN if msg.wParam == VK_ESCAPE as usize => {
-                    return self.tip_command(db, TIP_CANCEL);
+                    return self.tip_command(db, TIP_ESCAPE);
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_KEYDOWN => tip.focus_editor(),
                 WM_TIMER if msg.wParam == SEARCH || msg.wParam == PREVIEW => {
@@ -2289,45 +2302,41 @@ impl TipText {
             return Ok(());
         }
         unsafe {
-            let edit = CreateWindowExW(
-                0,
-                w!("EDIT"),
-                null(),
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32,
-                self.px(16),
-                self.px(48),
-                (self.surface.width - self.px(32)).max(1),
-                (self.surface.height - self.px(48) - self.px(TIP_BOTTOM)).max(1),
-                hwnd,
-                1 as HMENU,
-                GetModuleHandleW(null()),
-                null(),
-            );
+            // 编辑框在后台准备好文字、字体和选区后再显示，避免先露出空白控件。
+            let mut edit = self.editor.get();
             if edit.is_null() {
-                return Err("无法打开文本编辑".into());
+                let mut style = WS_CHILD | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
+                if self.limit() > 0 {
+                    style |= WS_VSCROLL;
+                }
+                edit = CreateWindowExW(
+                    0, w!("EDIT"), null(), style,
+                    self.px(16), self.px(50),
+                    (self.surface.width - self.px(32)).max(1),
+                    (self.surface.height - self.px(50) - self.px(TIP_BOTTOM)).max(1),
+                    hwnd, 1 as HMENU, GetModuleHandleW(null()), null(),
+                );
+                if edit.is_null() {
+                    return Err("无法打开文本编辑".into());
+                }
+                SendMessageW(edit, WM_SETFONT, self.body.0 as usize, 0);
+                SendMessageW(edit, EM_SETLIMITTEXT, 16 * 1024 * 1024, 0);
+                if SetWindowSubclass(edit, Some(tip_edit_proc), TIP_SUBCLASS, hwnd as usize) == 0 {
+                    DestroyWindow(edit);
+                    return Err("无法编辑文本".into());
+                }
+                self.editor.set(edit);
             }
-            SendMessageW(edit, WM_SETFONT, self.body.0 as usize, 1);
             let chars = wide(&self.original.replace('\n', "\r\n"));
-            SendMessageW(edit, EM_SETLIMITTEXT, 16 * 1024 * 1024, 0);
             if SetWindowTextW(edit, chars.as_ptr()) == 0
                 || GetWindowTextLengthW(edit) as usize != chars.len() - 1
             {
-                DestroyWindow(edit);
                 return Err("无法完整载入原文，未进入编辑模式".into());
             }
-            if SetWindowSubclass(edit, Some(tip_edit_proc), TIP_SUBCLASS, hwnd as usize) == 0 {
-                DestroyWindow(edit);
-                return Err("无法编辑文本".into());
-            }
-            self.editor.set(edit);
             self.editing.set(true);
             self.dirty.set(false);
             self.notice.set("");
             self.hot.set(None);
-            if IsWindowVisible(hwnd) != 0 {
-                SetForegroundWindow(hwnd);
-                SetFocus(edit);
-            }
             // 预览展开了制表符，编辑框使用 CRLF。切换时把选区还原到原文位置。
             let (start, end) = self.selection();
             if start != end {
@@ -2346,32 +2355,38 @@ impl TipText {
                 }
                 SendMessageW(edit, EM_SETSEL, first as usize, last as isize);
             }
-            InvalidateRect(hwnd, null(), 0);
+            ShowWindow(edit, SW_SHOWNOACTIVATE);
+            if IsWindowVisible(hwnd) != 0 {
+                SetForegroundWindow(hwnd);
+                SetFocus(edit);
+                UpdateWindow(edit);
+            }
+            self.refresh_header(hwnd);
         }
         Ok(())
     }
 
     fn cancel_edit(&self, hwnd: HWND) {
-        let edit = self.editor.replace(null_mut());
-        if !edit.is_null() {
-            unsafe {
-                RemoveWindowSubclass(edit, Some(tip_edit_proc), TIP_SUBCLASS);
-                DestroyWindow(edit);
-            }
-        }
         self.editing.set(false);
         self.dirty.set(false);
         self.hot.set(None);
         self.notice.set("");
         self.count.set(self.original.chars().count());
         unsafe {
+            ShowWindow(self.editor.get(), SW_HIDE);
+            InvalidateRect(hwnd, null(), 0);
+            UpdateWindow(hwnd);
             let owner = GetWindow(hwnd, GW_OWNER);
             if IsWindowVisible(owner) != 0 {
                 SetForegroundWindow(owner);
                 SetFocus(owner);
             }
         }
-        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+
+    fn refresh_header(&self, hwnd: HWND) {
+        let header = RECT { left: 0, top: 0, right: self.surface.width, bottom: self.px(42) };
+        unsafe { InvalidateRect(hwnd, &header, 0) };
     }
 
     fn mark_dirty(&self, hwnd: HWND) {
@@ -2379,7 +2394,7 @@ impl TipText {
         self.dirty.set(text != self.original);
         self.count.set(text.chars().count());
         self.notice.set("");
-        unsafe { InvalidateRect(hwnd, null(), 0) };
+        self.refresh_header(hwnd);
     }
 
     fn button_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -2459,11 +2474,10 @@ impl TipText {
         let editing = self.editing.get();
         let status_end = self.button_rect(0).left - p(6);
         let selected = !editing && self.anchor.get() != self.caret.get();
-        let title = if editing { "编辑文本" } else { "原文预览" };
         let status = if !self.notice.get().is_empty() {
             self.notice.get().to_string()
         } else if self.dirty.get() {
-            "未保存".to_string()
+            format!("{} 字符 · 未保存", self.count.get())
         } else if selected {
             "已选中".to_string()
         } else {
@@ -2471,16 +2485,8 @@ impl TipText {
         };
         let show_status = self.dirty.get() || selected || !self.notice.get().is_empty();
         let color = if show_status { t.blue_down } else { t.muted };
-        SelectObject(dc, self.body.0);
-        if status_end < p(146) && show_status {
-            label(&status, p(16), status_end, color);
-        } else {
-            label(title, p(16), status_end, t.ink);
-            if status_end >= p(146) {
-                SelectObject(dc, self.small.0);
-                label(&status, p(86), status_end, color);
-            }
-        }
+        SelectObject(dc, self.small.0);
+        label(&status, p(16), status_end, color);
         self.draw_buttons(dc);
         let first = self.first.get();
         let last = (first + self.visible()).min(self.starts.len() as i32);
@@ -2571,11 +2577,20 @@ impl TextTip {
         let width = self._state.surface.width;
         let height = self._state.surface.height;
         let dpi = self._state.dpi;
-        self._state.cancel_edit(self.hwnd);
-        self._state = Box::new(TipText::new(width, height, dpi, text, true)?);
+        let next = Box::new(TipText::new(width, height, dpi, text, true)?);
         unsafe {
-            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, std::ptr::from_ref(&*self._state) as isize);
+            let edit = self._state.editor.get();
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, std::ptr::from_ref(&*next) as isize);
+            RemoveWindowSubclass(edit, Some(tip_edit_proc), TIP_SUBCLASS);
+            DestroyWindow(edit);
+            self._state = next;
             InvalidateRect(self.hwnd, null(), 0);
+            UpdateWindow(self.hwnd);
+            let owner = GetWindow(self.hwnd, GW_OWNER);
+            if IsWindowVisible(owner) != 0 {
+                SetForegroundWindow(owner);
+                SetFocus(owner);
+            }
         }
         self.notice("已保存");
         Ok(())
@@ -2610,7 +2625,9 @@ impl TextTip {
             let width = r.right - r.left;
             // 短文本不需要整块长文阅读区，编辑时保持窗口高度稳定。
             let mut height = r.bottom - r.top;
-            if text.chars().take(121).count() <= 120 && text.lines().count() <= 5 {
+            if text.chars().take(49).count() <= 48 && text.lines().count() <= 3 {
+                height = height.min(164 * dpi / 96);
+            } else if text.chars().take(121).count() <= 120 && text.lines().count() <= 5 {
                 height = height.min(268 * dpi / 96);
             }
             let state = Box::new(TipText::new(width, height, dpi, text, editable)?);
@@ -2679,6 +2696,7 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             PostMessageW(GetWindow(hwnd, GW_OWNER), TIP_ACTION, TIP_CANCEL, hwnd as isize);
             0
         }
+        WM_MOUSEWHEEL if state.editing.get() => 0,
         WM_MOUSEWHEEL => {
             let delta = state.wheel.get() + (wp >> 16) as i16 as i32;
             state.wheel.set(delta % 120);
@@ -2800,7 +2818,7 @@ unsafe extern "system" fn tip_edit_proc(
     if msg == WM_KEYDOWN {
         let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
         let command = match wp as u16 {
-            VK_ESCAPE => TIP_CANCEL,
+            VK_ESCAPE => TIP_ESCAPE,
             VK_S if ctrl => TIP_SAVE,
             VK_A if ctrl => return SendMessageW(hwnd, EM_SETSEL, 0, -1),
             _ => return DefSubclassProc(hwnd, msg, wp, lp),
