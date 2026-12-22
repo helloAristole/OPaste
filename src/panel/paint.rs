@@ -29,19 +29,6 @@ fn tone() -> opaste::Palette {
 const PAGE_SIZE: usize = 30;
 const CARD_GAP: i32 = 8;
 const CARD_STEP: i32 = 120;
-const COMPACT_STEP: i32 = 92;
-
-thread_local! {
-    static COMPACT_CARDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub(super) fn set_compact_cards(enabled: bool) {
-    COMPACT_CARDS.set(enabled);
-}
-
-pub(super) fn compact_cards() -> bool {
-    COMPACT_CARDS.get()
-}
 const HEADER_TOP: i32 = 5;
 const BODY_TOP: i32 = 31;
 const BODY_BOTTOM: i32 = 6;
@@ -313,13 +300,8 @@ impl Paint {
         let search_left = px(132);
         let search = rect(search_left, px(16), right - px(74) - search_left, px(32));
         let list = rect(px(16), px(98), width - 2 * px(16), height - px(44) - px(98));
-        // 卡片留出两到三行正文，或一张能看清的图片。
-        let step = if COMPACT_CARDS.get() {
-            COMPACT_STEP
-        } else {
-            CARD_STEP
-        };
-        let count = ((list.bottom - list.top + px(CARD_GAP)) / px(step)).clamp(1, PAGE_SIZE as i32);
+        // 卡片留出两到三行正文，或一张能看清的图片。空列表仍用这个高度估算可见行数。
+        let count = ((list.bottom - list.top + px(CARD_GAP)) / px(CARD_STEP)).clamp(1, PAGE_SIZE as i32);
         Ok(Self {
             surface,
             body: Font::new(px(17).max(min_body), FW_NORMAL)?,
@@ -680,7 +662,7 @@ impl Paint {
         let p = |n| self.px(n);
         let button = self.more_button();
         let width = if view.more_confirm { p(196) } else { p(172) };
-        let mut height = p(12) + 3 * p(32);
+        let mut height = p(12) + 2 * p(32);
         if view.more_confirm {
             height = p(118);
         } else {
@@ -728,7 +710,7 @@ impl Paint {
             Hit::ShowHidden,
             rect(
                 menu.left + p(6),
-                menu.top + p(6) + 3 * p(32),
+                menu.top + p(6) + 2 * p(32),
                 menu.right - menu.left - p(12),
                 p(32),
             ),
@@ -750,28 +732,12 @@ impl Paint {
         })
     }
 
-    fn compact_entry(&self, menu: RECT, view: &View) -> Option<(Hit, RECT)> {
-        if view.more_confirm {
-            return None;
-        }
-        let p = |n| self.px(n);
-        Some((
-            Hit::CompactCards,
-            rect(
-                menu.left + p(6),
-                menu.top + p(6) + 2 * p(32),
-                menu.right - menu.left - p(12),
-                p(32),
-            ),
-        ))
-    }
-
     fn overflow_rows(&self, menu: RECT, view: &View) -> Vec<(Hit, RECT)> {
         if view.more_confirm {
             return Vec::new();
         }
         let p = |n| self.px(n);
-        let mut top = menu.top + p(6) + 3 * p(32);
+        let mut top = menu.top + p(6) + 2 * p(32);
         if !view.hidden_filters.is_empty() {
             top += p(32);
             if view.show_open {
@@ -834,7 +800,6 @@ impl Paint {
                 for (hit, row) in self
                     .more_rows(menu, view.more_confirm)
                     .into_iter()
-                    .chain(self.compact_entry(menu, view))
                     .chain(self.show_entry(menu, view))
                     .chain(self.overflow_rows(menu, view))
                 {
@@ -1130,7 +1095,6 @@ impl Paint {
             Hit::AddGroup => "新建分组",
             Hit::ClearSearch => "清空搜索",
             Hit::UndoHide => "撤销隐藏",
-            Hit::CompactCards => "切换紧凑列表",
             Hit::ShowHidden | Hit::Restore(_) => return,
             Hit::PinWindow if view.pinned => "取消固定面板",
             Hit::PinWindow => "固定面板",
@@ -1539,18 +1503,11 @@ impl Paint {
         let danger = if t.card == WHITE { 0xc53943 } else { 0xff9098 };
         text(dc, label(clear), "清空当前所有记录", danger, DT_LEFT);
         text(dc, label(settings), "设置", t.ink, DT_LEFT);
-            if let Some((_, row)) = self.compact_entry(menu, view) {
-                let color = if view.compact { t.blue } else { t.ink };
-                text(dc, label(row), "紧凑列表", color, DT_LEFT);
-                if view.compact {
-                    text(dc, label(row), "开", color, DT_RIGHT);
-                }
-            }
-            if let Some((_, row)) = self.show_entry(menu, view) {
-                let color = if view.show_open { t.blue } else { t.ink };
-                text(dc, label(row), "显示分类", color, DT_LEFT);
-                text(dc, label(row), if view.show_open { "▴" } else { "▾" }, color, DT_RIGHT);
-            }
+        if let Some((_, row)) = self.show_entry(menu, view) {
+            let color = if view.show_open { t.blue } else { t.ink };
+            text(dc, label(row), "显示分类", color, DT_LEFT);
+            text(dc, label(row), if view.show_open { "▴" } else { "▾" }, color, DT_RIGHT);
+        }
         for (hit, row) in self.overflow_rows(menu, view) {
             let Hit::Filter(filter) = hit else { continue };
             text(dc, label(row), &Self::filter_name(view, filter), t.ink, DT_LEFT);
@@ -1580,7 +1537,6 @@ impl Paint {
         let rows = self.more_rows(menu, view.more_confirm);
         for (hit, row) in rows
             .into_iter()
-            .chain(self.compact_entry(menu, view))
             .chain(self.show_entry(menu, view))
             .chain(self.overflow_rows(menu, view))
         {
@@ -2407,6 +2363,7 @@ mod tests {
         assert!(panel.more_menu(&view).is_none());
         view.more_open = true;
         let menu = panel.more_menu(&view).unwrap();
+        assert_eq!(menu.bottom - menu.top, 12 + 2 * 32);
         let rows = panel.more_rows(menu, false);
         let mid = |area: RECT| ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
         let (clear_x, clear_y) = mid(rows[0].1);

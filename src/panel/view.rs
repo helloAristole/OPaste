@@ -26,7 +26,6 @@ pub(super) enum Hit {
     ConfirmClear,
     CancelClear,
     MenuSettings,
-    CompactCards,
     ClearSearch,
     UndoHide,
     Help,
@@ -75,8 +74,6 @@ pub(crate) struct View {
     pub(super) drag_swap: Option<Filter>,
     /// 刚刚隐藏的分类，页脚可以撤销。
     pub(super) undo_hide: Option<Filter>,
-    /// 可选的较矮卡片。默认关闭。
-    pub compact: bool,
 }
 
 impl View {
@@ -209,7 +206,6 @@ impl Default for View {
             drag_outside: false,
             drag_swap: None,
             undo_hide: None,
-            compact: false,
         }
     }
 }

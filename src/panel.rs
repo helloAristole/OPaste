@@ -12,7 +12,7 @@ mod view;
 
 use crate::history::History;
 use opaste::{wide, Filter};
-use paint::{compact_cards, set_compact_cards, Paint};
+use paint::Paint;
 pub(crate) use preview::PreviewTarget;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -137,7 +137,6 @@ impl Window {
             return Err("历史面板已打开".into());
         }
         let mut view = Box::new(View::default());
-        view.compact = compact_cards();
         let mut filter = saved_filter();
         view.load(db, "", filter, 0)?;
         if let Filter::Group(id) = filter {
@@ -1221,7 +1220,6 @@ impl Window {
                                 | Hit::MenuSettings
                                 | Hit::ShowHidden
                                 | Hit::Restore(_)
-                                | Hit::CompactCards
                                 | Hit::Filter(_)
                         )
                     {
@@ -1392,14 +1390,6 @@ impl Window {
                             .load(db, &self.view.query.clone(), self.view.filter, 0)?;
                     }
                 }
-            },
-            Hit::CompactCards => {
-                self.view.compact = !self.view.compact;
-                set_compact_cards(self.view.compact);
-                save_compact(self.view.compact);
-                self.view.more_open = false;
-                self.layout()?;
-                return Ok(Action::Handled);
             },
             Hit::Row(i) => {
                 unsafe { SetFocus(self.hwnd) };
@@ -1622,22 +1612,6 @@ fn finish_drag(view: &mut View, dragged: Filter, hit: Hit, outside: bool) -> boo
     hidden
 }
 
-fn save_compact(enabled: bool) {
-    let Some(path) = filter_file().map(|path| path.with_file_name("panel-compact.txt")) else {
-        return;
-    };
-    if let Err(error) = std::fs::write(path, if enabled { "1\n" } else { "0\n" }) {
-        eprintln!("保存紧凑列表失败：{error}");
-    }
-}
-
-fn load_compact_file(path: &Path) {
-    let enabled = std::fs::read_to_string(path)
-        .ok()
-        .is_some_and(|text| text.trim() == "1");
-    set_compact_cards(enabled);
-}
-
 fn restore_filter(view: &mut View, filter: Filter) {
     TOOLBAR.with(|toolbar| {
         let mut toolbar = toolbar.borrow_mut();
@@ -1710,7 +1684,6 @@ pub(crate) fn load_panel_size(dir: &Path) {
     let saved = std::fs::read_to_string(&path);
     SIZE_FILE.replace(Some(path.clone()));
     load_toolbar_file(&path.with_file_name("toolbar.txt"));
-    load_compact_file(&path.with_file_name("panel-compact.txt"));
     let Ok(saved) = saved else { return };
     let mut fields = saved.split_whitespace().map(str::parse::<i32>);
     if let (Some(Ok(width)), Some(Ok(height)), Some(Ok(dpi)), None) =
