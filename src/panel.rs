@@ -828,9 +828,8 @@ impl Window {
             other => {
                 let editable = matches!(other, opaste::Clip::Text(_) | opaste::Clip::Rich { .. });
                 if let Some(text) = clip_text(other) {
-                    if text.chars().count() > 80 || text.contains('\n') {
-                        self.tip = Some(TextTip::show(self.hwnd, id, &text, editable)?);
-                    }
+                    // 短文本也在左侧展开，方便直接复制或编辑。
+                    self.tip = Some(TextTip::show(self.hwnd, id, &text, editable)?);
                 }
             }
         }
