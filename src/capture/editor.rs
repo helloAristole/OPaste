@@ -700,6 +700,16 @@ impl Editor {
         self.handle_mark().map(|mark| mark.color)
     }
 
+    /// 当前要标出两端的箭头。新画一支时先不显示，避免挡住落点。
+    pub fn handle_arrow(&self) -> Option<(Point, Point)> {
+        self.handle_arrow_mark()
+            .map(|mark| (mark.start, mark.end))
+    }
+
+    pub fn handle_arrow_color(&self) -> Option<u32> {
+        self.handle_arrow_mark().map(|mark| mark.color)
+    }
+
     /// 正在拖已有框的边或角。
     pub fn dragging_box(&self) -> bool {
         self.moving
@@ -739,6 +749,34 @@ impl Editor {
             })?;
         let mark = self.marks.get(index)?;
         (mark.tool == self.tool && boxed(mark)).then_some(mark)
+    }
+
+    fn handle_arrow_mark(&self) -> Option<&Mark> {
+        if self.tool != Tool::Arrow {
+            return None;
+        }
+        if self.moving.is_some() {
+            return self.draft.as_ref().filter(|mark| mark.tool == Tool::Arrow);
+        }
+        if self.draft.is_some() {
+            return None;
+        }
+        let index = self
+            .active
+            .filter(|&index| {
+                self.marks
+                    .get(index)
+                    .is_some_and(|mark| mark.tool == Tool::Arrow)
+            })
+            .or_else(|| self.hit_mark_index(self.cursor))
+            .or_else(|| {
+                self.marks
+                    .iter()
+                    .rposition(|mark| arrow_grip(mark, self.cursor) != Grip::Move)
+            })?;
+        self.marks
+            .get(index)
+            .filter(|mark| mark.tool == Tool::Arrow)
     }
 
     /// 命中当前工具下的已有标注，用来切换拖动光标、双击改字和悬停滚轮缩放。
@@ -1717,6 +1755,22 @@ mod tests {
         assert_eq!(editor.marks[0].color, 0x004643ff);
         editor.apply(Action::Redo);
         assert_eq!(editor.marks[0].end, Point::new(55, 40));
+    }
+
+    #[test]
+    fn finished_arrow_shows_handles_on_both_ends() {
+        let mut editor = selected();
+        editor.apply(Action::Tool(Tool::Arrow));
+        editor.begin(Point::new(28, 24));
+        editor.drag(Point::new(52, 24));
+        assert_eq!(editor.handle_arrow(), None);
+        editor.end(Point::new(52, 24));
+        assert_eq!(
+            editor.handle_arrow(),
+            Some((Point::new(28, 24), Point::new(52, 24)))
+        );
+        editor.apply(Action::Tool(Tool::Rectangle));
+        assert_eq!(editor.handle_arrow(), None);
     }
 
     #[test]
