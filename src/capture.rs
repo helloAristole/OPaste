@@ -765,6 +765,20 @@ unsafe fn update_cursor(session: &Session) {
             IDC_IBEAM
         }
     } else if editor.tool != Tool::Select {
+        // 正在拖出新框时保持十字，方便对准起点和终点。
+        if editor.draft.is_some() && !editor.dragging_box() {
+            IDC_CROSS
+        } else {
+            match editor.box_handle(point) {
+                (0, 0) if editor.hit_mark_index(point).is_some() => IDC_SIZEALL,
+                (0, 0) => IDC_CROSS,
+                (0, _) => IDC_SIZENS,
+                (_, 0) => IDC_SIZEWE,
+                (x, y) if x == y => IDC_SIZENWSE,
+                _ => IDC_SIZENESW,
+            }
+        }
+    } else if editor.selecting_new() {
         IDC_CROSS
     } else {
         let anchor = editor.draft.as_ref().map_or(point, |m| m.start);

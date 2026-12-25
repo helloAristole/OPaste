@@ -465,8 +465,9 @@ fn shift_constrains_new_marks_but_not_moves_or_selection() {
         editor.end(Point::new(25, 35));
         let mark = editor.marks.last().unwrap();
         assert_eq!(mark.end, Point::new(25, 15));
-        editor.begin(Point::new(45, 15));
-        editor.end(Point::new(50, 25));
+        // 拖框线中段是移动；缩放点在角和边的中点上。
+        editor.begin(Point::new(35, 15));
+        editor.end(Point::new(40, 25));
         assert_eq!(editor.marks.last().unwrap().end, Point::new(30, 25));
     }
     editor.apply(Action::Tool(Tool::Arrow));

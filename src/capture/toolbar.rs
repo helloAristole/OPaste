@@ -634,6 +634,24 @@ impl Toolbar {
                 }
             }
         }
+        if let Some(area) = editor.handle_box() {
+            let radius = self
+                .px(5)
+                .clamp(4, 7)
+                .min((area.width().min(area.height()) / 5).max(1));
+            let middle = center(area);
+            let color = editor.handle_color().unwrap_or_else(accent);
+            for x in [area.left, middle.x, area.right - 1] {
+                for y in [area.top, middle.y, area.bottom - 1] {
+                    if x == middle.x && y == middle.y {
+                        continue;
+                    }
+                    let dot = Area::new(x - radius, y - radius, x + radius + 1, y + radius + 1);
+                    rounded(dc, dot, radius, color);
+                    rounded(dc, inset(dot, 1), radius, WHITE);
+                }
+            }
+        }
     }
 
     unsafe fn paint_panel(&self, dc: HDC, editor: &Editor, panel: Panel) {

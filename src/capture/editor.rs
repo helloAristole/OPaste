@@ -418,6 +418,8 @@ enum Grip {
     Head,
     /// 拖箭头尾。
     Tail,
+    /// 拖框的边或角。两个分量分别是左右、上下：-1 近边，1 远边，0 表示该轴不动。
+    Resize(i32, i32),
 }
 
 struct Moving {
@@ -677,6 +679,66 @@ impl Editor {
             .iter()
             .rev()
             .any(|mark| arrow_grip(mark, point) != Grip::Move)
+    }
+
+    /// 当前工具下，指针落在哪个框的缩放边上。正在新画一个框时不抢缩放。
+    pub fn box_handle(&self, point: Point) -> (i32, i32) {
+        if self.moving.is_none() && self.draft.is_some() {
+            return (0, 0);
+        }
+        self.handle_box()
+            .map(|area| edge_hit(area, point))
+            .unwrap_or((0, 0))
+    }
+
+    /// 需要画出缩放点的框：正在拖的框，或当前工具下刚画完、指针停着的框。
+    pub fn handle_box(&self) -> Option<Area> {
+        self.handle_mark().map(Mark::bounds)
+    }
+
+    pub fn handle_color(&self) -> Option<u32> {
+        self.handle_mark().map(|mark| mark.color)
+    }
+
+    /// 正在拖已有框的边或角。
+    pub fn dragging_box(&self) -> bool {
+        self.moving
+            .as_ref()
+            .is_some_and(|moving| matches!(moving.grip, Grip::Resize(_, _)))
+    }
+
+    /// 正在重新框选截图区域，或第一次拖出选区。
+    pub fn selecting_new(&self) -> bool {
+        let Some(mark) = self.draft.as_ref().filter(|mark| mark.tool == Tool::Select) else {
+            return self.selected.is_none();
+        };
+        if self.selected.is_none() {
+            return true;
+        }
+        let edges = self.hit(mark.start);
+        edges == (0, 0) && !self.selected.is_some_and(|area| area.contains(mark.start))
+    }
+
+    fn handle_mark(&self) -> Option<&Mark> {
+        if self.moving.is_some() {
+            return self.draft.as_ref().filter(|mark| boxed(mark));
+        }
+        if self.draft.is_some() {
+            return None;
+        }
+        let index = self
+            .active
+            .filter(|&index| self.marks.get(index).is_some_and(boxed))
+            .or_else(|| self.hit_mark_index(self.cursor))
+            .or_else(|| {
+                self.marks.iter().rposition(|mark| {
+                    mark.tool == self.tool
+                        && boxed(mark)
+                        && edge_hit(mark.bounds(), self.cursor) != (0, 0)
+                })
+            })?;
+        let mark = self.marks.get(index)?;
+        (mark.tool == self.tool && boxed(mark)).then_some(mark)
     }
 
     /// 命中当前工具下的已有标注，用来切换拖动光标、双击改字和悬停滚轮缩放。
@@ -974,10 +1036,14 @@ impl Editor {
         }
         // 同工具优先命中最上层标注。暂时移到草稿，避免预览同时绘制新旧位置。
         if let Some(index) = self.marks.iter().rposition(|m| {
-            m.tool == self.tool && (m.hit(start) || arrow_grip(m, start) != Grip::Move)
+            m.tool == self.tool
+                && (m.hit(start) || arrow_grip(m, start) != Grip::Move || box_grip(m, start) != Grip::Move)
         }) {
             let mark = self.marks.remove(index);
-            let grip = arrow_grip(&mark, start);
+            let grip = match box_grip(&mark, start) {
+                Grip::Move => arrow_grip(&mark, start),
+                grip => grip,
+            };
             self.moving = Some(Moving {
                 index,
                 anchor: start,
@@ -1035,6 +1101,10 @@ impl Editor {
         let bounds = self.selected.unwrap_or(self.screen);
         let mut end = bounds.clamp(point);
         if let Some(moving) = &mut self.moving {
+            if let Grip::Resize(dx, dy) = moving.grip {
+                resize_box(mark, moving.bounds, (dx, dy), end.relative_to(moving.anchor), bounds, self.shift);
+                return;
+            }
             if moving.grip != Grip::Move && mark.tool == Tool::Arrow {
                 let mut next = end;
                 let fixed = if moving.grip == Grip::Head {
@@ -1177,6 +1247,80 @@ impl Editor {
             self.marks.insert(moving.index, mark);
         }
     }
+}
+
+fn boxed(mark: &Mark) -> bool {
+    matches!(mark.tool, Tool::Rectangle | Tool::Ellipse)
+        || (mark.tool == Tool::Mosaic && mark.path.is_empty())
+}
+
+/// 只在八个缩放点附近改大小。框线中间仍用来拖动整个框。
+fn edge_hit(area: Area, point: Point) -> (i32, i32) {
+    const RADIUS: i32 = 6;
+    let radius = RADIUS.min((area.width().min(area.height()) / 3).max(1));
+    let middle = Point::new((area.left + area.right - 1) / 2, (area.top + area.bottom - 1) / 2);
+    let handles = [
+        ((-1, -1), Point::new(area.left, area.top)),
+        ((0, -1), Point::new(middle.x, area.top)),
+        ((1, -1), Point::new(area.right - 1, area.top)),
+        ((-1, 0), Point::new(area.left, middle.y)),
+        ((1, 0), Point::new(area.right - 1, middle.y)),
+        ((-1, 1), Point::new(area.left, area.bottom - 1)),
+        ((0, 1), Point::new(middle.x, area.bottom - 1)),
+        ((1, 1), Point::new(area.right - 1, area.bottom - 1)),
+    ];
+    let mut best = (0, 0);
+    let mut best_distance = radius + 1;
+    for (edges, handle) in handles {
+        let delta = point.relative_to(handle);
+        let distance = delta.x.abs().max(delta.y.abs());
+        if distance <= radius && distance < best_distance {
+            best = edges;
+            best_distance = distance;
+        }
+    }
+    best
+}
+
+fn box_grip(mark: &Mark, point: Point) -> Grip {
+    if !boxed(mark) {
+        return Grip::Move;
+    }
+    match edge_hit(mark.bounds(), point) {
+        (0, 0) => Grip::Move,
+        edges => Grip::Resize(edges.0, edges.1),
+    }
+}
+
+fn resize_box(mark: &mut Mark, origin: Area, edges: (i32, i32), delta: Point, bounds: Area, shift: bool) {
+    let mut area = origin;
+    if edges.0 < 0 {
+        area.left = (origin.left + delta.x).clamp(bounds.left, origin.right - 1);
+    } else if edges.0 > 0 {
+        area.right = (origin.right + delta.x).clamp(origin.left + 1, bounds.right);
+    }
+    if edges.1 < 0 {
+        area.top = (origin.top + delta.y).clamp(bounds.top, origin.bottom - 1);
+    } else if edges.1 > 0 {
+        area.bottom = (origin.bottom + delta.y).clamp(origin.top + 1, bounds.bottom);
+    }
+    if shift && matches!(mark.tool, Tool::Rectangle | Tool::Ellipse) {
+        let width = area.width();
+        let height = area.height();
+        let side = width.max(height);
+        if edges.0 < 0 {
+            area.left = (area.right - side).max(bounds.left);
+        } else {
+            area.right = (area.left + side).min(bounds.right);
+        }
+        if edges.1 < 0 {
+            area.top = (area.bottom - side).max(bounds.top);
+        } else {
+            area.bottom = (area.top + side).min(bounds.bottom);
+        }
+    }
+    mark.start = Point::new(area.left, area.top);
+    mark.end = Point::new(area.right - 1, area.bottom - 1);
 }
 
 /// 点在箭头尖或尾附近时拖的是这一端，用来改方向和长短。箭身中间仍是整支移动。
@@ -1573,5 +1717,22 @@ mod tests {
         assert_eq!(editor.marks[0].color, 0x004643ff);
         editor.apply(Action::Redo);
         assert_eq!(editor.marks[0].end, Point::new(55, 40));
+    }
+
+    #[test]
+    fn dragging_a_box_corner_resizes_it_instead_of_drawing_another() {
+        for tool in [Tool::Rectangle, Tool::Ellipse, Tool::Mosaic] {
+            let mut editor = selected();
+            editor.apply(Action::Tool(tool));
+            editor.begin(Point::new(28, 18));
+            editor.end(Point::new(44, 32));
+            assert_eq!(editor.marks.len(), 1);
+            editor.begin(Point::new(44, 32));
+            editor.end(Point::new(52, 40));
+            assert_eq!(editor.marks.len(), 1, "{tool:?} 拖角后不应再画出第二个框");
+            assert_eq!(editor.marks[0].bounds(), Area::new(28, 18, 53, 41));
+            editor.apply(Action::Undo);
+            assert_eq!(editor.marks[0].bounds(), Area::new(28, 18, 45, 33));
+        }
     }
 }
