@@ -475,8 +475,18 @@ impl App {
         if !tray::confirm(&question) {
             return Ok(());
         }
-        self.relaunch = Some(update::stage(&offer)?);
-        unsafe { PostQuitMessage(0) };
+        match update::stage(&offer) {
+            Ok(path) => {
+                self.relaunch = Some(path);
+                unsafe { PostQuitMessage(0) };
+            }
+            Err(error) => {
+                tray::message(
+                    &format!("更新没有完成：{error}\n当前版本可以继续使用。"),
+                    MB_ICONWARNING,
+                );
+            }
+        }
         Ok(())
     }
 

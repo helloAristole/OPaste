@@ -87,8 +87,8 @@ pub fn stage(offer: &Offer) -> Result<PathBuf, String> {
         Err(error) => return Err(error),
     };
     progress.install();
-    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
-        return Err("下载到的不是可执行程序".into());
+    if !complete_package(&bytes) {
+        return Err("下载到的不是完整程序，当前版本没有改动".into());
     }
     let original = std::env::current_exe().map_err(|e| e.to_string())?;
     swap_in(&bytes, &original)?;
@@ -97,24 +97,54 @@ pub fn stage(offer: &Offer) -> Result<PathBuf, String> {
     Ok(original)
 }
 
-/// Windows 允许改正在运行的程序的文件名。先挪开旧文件，再把新程序写回原路径。
+/// Windows 允许改正在运行的程序的文件名。先把新程序完整写到旁边，再换回原路径。
 pub(super) fn swap_in(bytes: &[u8], original: &Path) -> Result<(), String> {
+    let pending = original.with_file_name("opaste.update-new.exe");
     let retired = original.with_file_name("opaste.update-old.exe");
+    let _ = fs::remove_file(&pending);
+    if let Err(error) = fs::write(&pending, bytes) {
+        let _ = fs::remove_file(&pending);
+        return Err(format!("无法写入新程序：{error}"));
+    }
     let _ = fs::remove_file(&retired);
     if original.exists() {
         if let Err(error) = fs::rename(original, &retired) {
+            let _ = fs::remove_file(&pending);
             return Err(format!("无法移开正在运行的程序：{error}"));
         }
     }
-    if let Err(error) = fs::write(original, bytes) {
+    if let Err(error) = fs::rename(&pending, original) {
         let _ = fs::rename(&retired, original);
-        return Err(format!("无法写入新程序：{error}"));
+        let _ = fs::remove_file(&pending);
+        return Err(format!("无法换上新程序：{error}"));
     }
     Ok(())
 }
 
 pub(super) fn remove_retired(current: &Path) {
     let _ = fs::remove_file(current.with_file_name("opaste.update-old.exe"));
+    let _ = fs::remove_file(current.with_file_name("opaste.update-new.exe"));
+}
+
+fn complete_package(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+        return false;
+    }
+    let Ok(offset) = bytes[0x3c..0x40].try_into() else {
+        return false;
+    };
+    let pe = u32::from_le_bytes(offset) as usize;
+    pe.checked_add(4)
+        .is_some_and(|end| end <= bytes.len() && &bytes[pe..end] == b"PE\0\0")
+}
+
+fn finished_download(read: usize, total: Option<u64>) -> Result<(), String> {
+    if let Some(total) = total {
+        if (read as u64) < total {
+            return Err("下载中断，当前版本没有改动".into());
+        }
+    }
+    Ok(())
 }
 
 fn locate(url: &str) -> Result<(u32, String), String> {
@@ -245,6 +275,7 @@ fn exchange(
             }
             progress(body.len(), total);
         }
+        finished_download(body.len(), total)?;
         Ok((code, landed, body))
     }
 }
@@ -676,6 +707,21 @@ mod tests {
         assert_eq!(fs::read(&original).unwrap(), b"MZ-new");
         assert_eq!(fs::read(dir.join("opaste.update-old.exe")).unwrap(), b"MZ-old");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_download_is_not_treated_as_finished() {
+        assert!(finished_download(1200, Some(2800)).is_err());
+        assert!(finished_download(2800, Some(2800)).is_ok());
+        assert!(finished_download(1200, None).is_ok());
+        assert!(!complete_package(b"MZ-partial"));
+        let mut package = vec![0; 128];
+        package[..2].copy_from_slice(b"MZ");
+        package[0x3c] = 64;
+        package[64..68].copy_from_slice(b"PE\0\0");
+        assert!(complete_package(&package));
+        package.truncate(66);
+        assert!(!complete_package(&package));
     }
 
     #[test]
